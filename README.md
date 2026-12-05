@@ -2,6 +2,8 @@
 
 Use an iPad as the screen, keyboard and trackpad for Samsung DeX running on a Galaxy phone. Plug the phone into the iPad with a USB-C cable and the DeX desktop appears full screen on the iPad, with the phone's own screen turned off.
 
+<img src="docs/assets/dexpad.jpg" width="600" alt="DeX from a Galaxy Z Fold 8 on an iPad with a keyboard, showing the phone's camera view">
+
 Built and tested with a Galaxy Z Fold 8 (One UI 8) and an iPad on iPadOS 27.
 
 DexPad is a fork of [scrcpy-ios](https://github.com/moteng-network/scrcpy-ios), a native iPhone and iPad client for [scrcpy](https://github.com/Genymobile/scrcpy). It is GPL-3.0 like its upstream. The upstream README is kept as [README.upstream.md](README.upstream.md) (中文) and [README.en.md](README.en.md) (English); the other files in [docs/](docs/README.md) are upstream's documentation and still apply. DexPad is not on the App Store: you build and install it yourself with a free or paid Apple developer account.
