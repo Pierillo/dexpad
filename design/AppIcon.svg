@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B1B3A"/><stop offset="0.55" stop-color="#123A6B"/><stop offset="1" stop-color="#11806F"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2B6CF6"/><stop offset="1" stop-color="#7BE3C8"/>
+    </linearGradient>
+    <linearGradient id="phone" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#CFE6FF"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000" flood-opacity="0.45"/></filter>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <circle cx="820" cy="180" r="320" fill="#7BE3C8" opacity="0.10"/>
+  <!-- iPad -->
+  <g filter="url(#shadow)">
+    <rect x="132" y="236" width="700" height="520" rx="56" fill="#0A1020"/>
+    <rect x="164" y="268" width="636" height="456" rx="26" fill="url(#screen)"/>
+    <!-- DeX windows -->
+    <rect x="204" y="306" width="300" height="200" rx="16" fill="#FFFFFF" opacity="0.92"/>
+    <rect x="204" y="306" width="300" height="34" rx="16" fill="#0B1B3A" opacity="0.85"/>
+    <rect x="452" y="400" width="300" height="210" rx="16" fill="#FFFFFF" opacity="0.75"/>
+    <!-- taskbar -->
+    <rect x="164" y="672" width="636" height="52" fill="#0A1020" opacity="0.55"/>
+    <circle cx="430" cy="698" r="11" fill="#FFFFFF"/><circle cx="470" cy="698" r="11" fill="#7BE3C8"/><circle cx="510" cy="698" r="11" fill="#FFFFFF"/><circle cx="550" cy="698" r="11" fill="#2B6CF6"/>
+  </g>
+  <!-- Fold phone in front -->
+  <g filter="url(#shadow)">
+    <rect x="672" y="470" width="236" height="400" rx="38" fill="#0A1020"/>
+    <rect x="692" y="492" width="196" height="356" rx="22" fill="url(#phone)"/>
+    <line x1="790" y1="492" x2="790" y2="848" stroke="#9DB8DA" stroke-width="4"/>
+    <text x="790" y="700" font-family="SF Pro Display, Helvetica Neue, Arial" font-weight="800" font-size="70" fill="#123A6B" text-anchor="middle">DeX</text>
+  </g>
+</svg>

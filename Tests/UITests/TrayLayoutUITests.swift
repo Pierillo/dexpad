@@ -1,0 +1,382 @@
+import XCTest
+
+final class TrayLayoutUITests: XCTestCase {
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+    }
+    override func tearDownWithError() throws { XCUIDevice.shared.orientation = .portrait }
+    private func launch(mirror: Bool = false, viewOnly: Bool = false, reset: Bool = true) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages","(en)","-AppleLocale","en_US"]
+        if reset { app.launchArguments.append("--ui-test-reset") }
+        if mirror { app.launchArguments.append("--ui-test-mirror") }
+        if viewOnly { app.launchArguments.append("--ui-test-view-only") }
+        app.launch()
+        return app
+    }
+    private func snapshot(_ name: String) {
+        let attachment = XCTAttachment(screenshot:XCUIScreen.main.screenshot())
+        attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+    }
+
+    private func remotePoint(_ app: XCUIApplication) -> XCUICoordinate {
+        app.descendants(matching: .any).matching(identifier: "remoteSurface").firstMatch
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.24))
+    }
+
+    private func collapseOverview(_ app: XCUIApplication) {
+        let pin = app.buttons["zoomMapPin"]
+        if pin.label == "Unpin overview" { pin.tap() }
+        remotePoint(app).tap()
+        XCTAssertTrue(app.buttons["zoomMapExpand"].waitForExistence(timeout: 5))
+    }
+    func testOutsideTapAndEdgeHandlePersistence() {
+        let app=launch(mirror:true)
+        let toggle=app.buttons["trayToggle"]
+        XCTAssertTrue(toggle.waitForExistence(timeout:15));XCTAssertEqual(toggle.frame.maxX,app.frame.maxX,accuracy:4)
+        toggle.tap()
+        let panel=app.descendants(matching:.any).matching(identifier:"trayDragHandle").firstMatch
+        XCTAssertTrue(panel.waitForExistence(timeout:5))
+        app.coordinate(withNormalizedOffset:CGVector(dx:0.03,dy:0.15)).tap()
+        expectation(for:NSPredicate(format:"exists == false"),evaluatedWith:panel);waitForExpectations(timeout:4)
+        toggle.tap();app.buttons["trayPin"].tap()
+        app.coordinate(withNormalizedOffset:CGVector(dx:0.03,dy:0.15)).tap();XCTAssertTrue(panel.exists)
+        app.buttons["trayPin"].tap();toggle.tap()
+        toggle.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5)).press(forDuration:0.05,thenDragTo:app.coordinate(withNormalizedOffset:CGVector(dx:0.02,dy:0.65)),withVelocity:.slow,thenHoldForDuration:0.1)
+        XCTAssertEqual(toggle.frame.minX,app.frame.minX,accuracy:4);XCTAssertFalse(panel.exists)
+        toggle.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5)).press(forDuration:0.05,thenDragTo:app.coordinate(withNormalizedOffset:CGVector(dx:0.98,dy:0.42)),withVelocity:.slow,thenHoldForDuration:0.1)
+        XCTAssertEqual(toggle.frame.maxX,app.frame.maxX,accuracy:4)
+        let saved=toggle.frame;app.terminate();let restored=launch(mirror:true,reset:false).buttons["trayToggle"]
+        XCTAssertTrue(restored.waitForExistence(timeout:15));XCTAssertEqual(restored.frame.maxX,saved.maxX,accuracy:4);XCTAssertEqual(restored.frame.midY,saved.midY,accuracy:4)
+        snapshot("tray-edge-restored")
+    }
+    func testZoomOverviewControlsViewport() {
+        let environment = ProcessInfo.processInfo.environment
+        let host = environment["SCRCPY_TEST_HOST"] ?? environment["TEST_RUNNER_SCRCPY_TEST_HOST"]
+        let app: XCUIApplication
+        if let host {
+            app = XCUIApplication()
+            app.launchArguments = ["--ui-test-reset", "--autoconnect", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+            app.launchEnvironment["SCRCPY_TEST_HOST"] = host
+            app.launchEnvironment["SCRCPY_TEST_PORT"] = environment["SCRCPY_TEST_PORT"] ?? environment["TEST_RUNNER_SCRCPY_TEST_PORT"] ?? "5555"
+            app.launch()
+            let state = app.staticTexts["connectionState"]
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "ready"), object: state)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 65), .completed)
+        } else {
+            app = launch(mirror: true)
+        }
+        let map = app.descendants(matching: .any).matching(identifier: "zoomMapViewport").firstMatch
+        let expand = app.buttons["zoomMapExpand"]
+        XCTAssertFalse(map.isHittable)
+        app.buttons["trayToggle"].tap()
+        app.buttons["trayPin"].tap()
+        app.buttons["trayZoomIn"].tap()
+        XCTAssertTrue(map.waitForExistence(timeout: 5))
+        XCTAssertLessThan(map.frame.midX, app.frame.midX)
+        XCTAssertGreaterThan(map.frame.midY, app.frame.midY)
+        snapshot("zoom-overview-expanded")
+        let start = map.value as? String
+        map.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+        XCTAssertNotEqual(map.value as? String, start)
+        let percent = app.staticTexts["trayZoomPercent"].label
+        map.pinch(withScale: 1.6, velocity: 1)
+        XCTAssertNotEqual(app.staticTexts["trayZoomPercent"].label, percent)
+        let move = app.descendants(matching: .any).matching(identifier: "zoomMapDrag").firstMatch
+        let head = move.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let before = map.frame
+        head.press(forDuration: 0.1, thenDragTo: head.withOffset(CGVector(dx: 42, dy: -70)))
+        XCTAssertEqual(map.frame.minX - before.minX, 42, accuracy: 5)
+        XCTAssertEqual(map.frame.minY - before.minY, -70, accuracy: 5)
+        collapseOverview(app)
+        XCTAssertTrue(expand.exists)
+        XCTAssertFalse(map.isHittable)
+        expand.tap()
+        XCTAssertEqual(map.frame.minX - before.minX, 42, accuracy: 5)
+        if host != nil {
+            app.buttons["zoomMapPin"].tap()
+            app.buttons["trayPin"].tap()
+            app.buttons["trayToggle"].tap()
+            let surface = app.descendants(matching: .any).matching(identifier: "remoteSurface").firstMatch
+            let view = map.value as? String
+            surface.pinch(withScale: 1.5, velocity: 1)
+            XCTAssertEqual(map.value as? String, view)
+            app.buttons["trayToggle"].tap()
+        }
+        app.buttons["trayFit"].tap()
+        XCTAssertFalse(map.isHittable)
+        XCTAssertFalse(expand.isHittable)
+    }
+
+    func testCollapsedMapHandleMovesAndRemembersEdge() {
+        func showMapHandle(_ app: XCUIApplication) -> XCUIElement {
+            app.buttons["trayToggle"].tap()
+            app.buttons["trayZoomIn"].tap()
+            collapseOverview(app)
+            return app.buttons["zoomMapExpand"]
+        }
+
+        let app = launch(mirror: true)
+        let handle = showMapHandle(app)
+        XCTAssertTrue(handle.waitForExistence(timeout: 5))
+        XCTAssertEqual(handle.frame.minX, app.frame.minX, accuracy: 4)
+        let before = handle.frame
+        let center = CGVector(dx: 0.5, dy: 0.5)
+        let start = handle.coordinate(withNormalizedOffset: center)
+        start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -110)),
+                    withVelocity: .slow, thenHoldForDuration: 0.1)
+        XCTAssertEqual(handle.frame.minX, before.minX, accuracy: 4)
+        XCTAssertLessThan(handle.frame.minY, before.minY - 80)
+
+        handle.coordinate(withNormalizedOffset: center).press(forDuration: 0.1,
+            thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.23)))
+        XCTAssertEqual(handle.frame.maxX, app.frame.maxX, accuracy: 4)
+        let saved = handle.frame
+        let map = app.descendants(matching: .any).matching(identifier: "zoomMapViewport").firstMatch
+        XCTAssertFalse(map.isHittable)
+        handle.tap()
+        XCTAssertTrue(map.waitForExistence(timeout: 5))
+        collapseOverview(app)
+        XCTAssertEqual(handle.frame.midY, saved.midY, accuracy: 4)
+
+        app.terminate()
+        let restoredApp = launch(mirror: true, reset: false)
+        let restored = showMapHandle(restoredApp)
+        XCTAssertTrue(restored.waitForExistence(timeout: 5))
+        XCTAssertEqual(restored.frame.maxX, saved.maxX, accuracy: 4)
+        XCTAssertEqual(restored.frame.midY, saved.midY, accuracy: 4)
+        restored.coordinate(withNormalizedOffset: center).press(forDuration: 0.1,
+            thenDragTo: restoredApp.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.70)))
+        XCTAssertEqual(restored.frame.minX, restoredApp.frame.minX, accuracy: 4)
+        snapshot("zoom-map-handle-left")
+    }
+
+    func testOverviewPinAndWindowSizeAreRestored() {
+        func zoomIn(_ app: XCUIApplication) -> XCUIElement {
+            app.buttons["trayToggle"].tap()
+            app.buttons["trayZoomIn"].tap()
+            return app.descendants(matching: .any).matching(identifier: "zoomMapViewport").firstMatch
+        }
+
+        let app = launch(mirror: true)
+        let map = zoomIn(app), pin = app.buttons["zoomMapPin"], handle = app.buttons["zoomMapExpand"]
+        XCTAssertTrue(map.waitForExistence(timeout: 5))
+        XCTAssertEqual(pin.label, "Unpin overview")
+        XCTAssertFalse(app.staticTexts["Map"].exists)
+        XCTAssertFalse(app.buttons["zoomMapCollapse"].exists)
+        let remote = remotePoint(app)
+        remote.tap()
+        XCTAssertTrue(map.exists)
+        XCTAssertFalse(handle.exists)
+
+        let before = map.frame.size
+        let grip = app.descendants(matching: .any).matching(identifier: "zoomMapResize").firstMatch
+        let grab = grip.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grab.press(forDuration: 0.05, thenDragTo: grab.withOffset(CGVector(dx: 82, dy: 0)),
+                   withVelocity: .slow, thenHoldForDuration: 0.1)
+        let enlarged = map.frame.size
+        XCTAssertGreaterThan(enlarged.width, before.width + 8)
+        XCTAssertGreaterThan(enlarged.height, before.height + 8)
+        XCTAssertEqual(enlarged.width / enlarged.height, before.width / before.height, accuracy: 0.025)
+        snapshot("overview-resized")
+
+        let enlargedGrip = grip.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        enlargedGrip.press(forDuration: 0.05, thenDragTo: enlargedGrip.withOffset(CGVector(dx: -34, dy: -16)),
+                           withVelocity: .slow, thenHoldForDuration: 0.1)
+        let resized = map.frame.size
+        XCTAssertLessThan(resized.width, enlarged.width - 5)
+        XCTAssertLessThan(resized.height, enlarged.height - 5)
+
+        pin.tap()
+        XCTAssertEqual(pin.label, "Pin overview")
+        let keyboard = app.buttons["keyboard"]
+        keyboard.tap()
+        XCTAssertTrue(app.buttons["key.Ctrl"].waitForExistence(timeout: 5))
+        XCTAssertTrue(map.exists)
+        keyboard.tap()
+        remote.press(forDuration: 0.05, thenDragTo: remote.withOffset(CGVector(dx: 32, dy: 22)))
+        XCTAssertTrue(handle.waitForExistence(timeout: 5))
+        handle.tap()
+        XCTAssertEqual(map.frame.size, resized)
+        app.terminate()
+
+        let restored = launch(mirror: true, reset: false)
+        let restoredMap = zoomIn(restored)
+        XCTAssertTrue(restoredMap.waitForExistence(timeout: 5))
+        XCTAssertEqual(restoredMap.frame.size, resized)
+        XCTAssertEqual(restored.buttons["zoomMapPin"].label, "Pin overview")
+    }
+
+    func testApplicationSettingsUseAvailableHeight() {
+        let app = launch()
+        XCTAssertTrue(app.buttons["appSettings"].waitForExistence(timeout:15))
+        app.buttons["appSettings"].tap()
+        let field = app.textFields["localDeviceName"], done = app.buttons["settingsDone"]
+        XCTAssertTrue(field.waitForExistence(timeout:5)); XCTAssertTrue(done.isHittable)
+        XCTAssertGreaterThan(done.frame.maxY,app.frame.height*0.85)
+        XCTAssertLessThan(app.staticTexts["Settings"].frame.minY,app.frame.height*0.25)
+        if app.frame.width > 600 {
+            XCTAssertTrue(app.buttons["privacyPolicy"].isHittable)
+            XCTAssertGreaterThan(app.buttons["privacyPolicy"].frame.minX,field.frame.midX)
+            XCTAssertLessThan(done.frame.minY-app.buttons["languagePicker"].frame.maxY,120)
+            XCTAssertFalse(app.buttons["settingsScrollHint"].exists)
+        }
+        snapshot("application-settings-full-height")
+        done.tap()
+        XCTAssertTrue(app.buttons["connect"].waitForExistence(timeout:5))
+    }
+    func testTrayDragAndResize() {
+        let app = launch(mirror:true)
+        XCTAssertTrue(app.buttons["trayToggle"].waitForExistence(timeout:15))
+        let toggle = app.buttons["trayToggle"], beforeToggle = app.buttons["trayToggle"].frame
+        let toggleStart = toggle.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5))
+        toggleStart.press(forDuration:0.05,thenDragTo:toggleStart.withOffset(CGVector(dx:-48,dy:-20)),withVelocity:.slow,thenHoldForDuration:0.1)
+        XCTAssertEqual(toggle.frame.maxX,beforeToggle.maxX,accuracy:4)
+        XCTAssertEqual(toggle.frame.minY-beforeToggle.minY,-20,accuracy:4)
+        toggle.tap()
+        let handle = app.descendants(matching:.any).matching(identifier:"trayDragHandle").firstMatch
+        XCTAssertTrue(handle.waitForExistence(timeout:5))
+        let distance = min(120,(app.frame.width-300)/2)
+        for delta in [CGVector(dx:-distance,dy:-45),CGVector(dx:distance/2,dy:30),CGVector(dx:-distance/3,dy:-30)] {
+            let before = handle.frame
+            print("TRAY BEFORE", before, "APP", app.frame)
+            let start = handle.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5))
+            start.press(forDuration:0.05,thenDragTo:start.withOffset(delta),withVelocity:.slow,thenHoldForDuration:0.1)
+            XCTAssertEqual(handle.frame.minX-before.minX,delta.dx,accuracy:4)
+            XCTAssertEqual(handle.frame.minY-before.minY,delta.dy,accuracy:4)
+        }
+        app.buttons["trayPin"].tap()
+        XCTAssertFalse(app.buttons["trayToggle"].exists)
+        snapshot("tray-dragged-and-pinned")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(app.buttons["runtimeSettings"].waitForExistence(timeout:5))
+        XCTAssertGreaterThanOrEqual(handle.frame.minX,app.frame.minX)
+        XCTAssertGreaterThanOrEqual(handle.frame.minY,app.frame.minY)
+        XCTAssertLessThanOrEqual(handle.frame.maxX,app.frame.maxX)
+        XCTAssertLessThanOrEqual(handle.frame.maxY,app.frame.maxY)
+        snapshot("tray-landscape")
+    }
+    func testRuntimeSettingsAndMoreActions() {
+        let app = launch(mirror:true)
+        XCTAssertTrue(app.buttons["runtimeSettings"].waitForExistence(timeout:15))
+        app.buttons["runtimeSettings"].tap()
+        XCTAssertTrue(app.buttons["runtimeDone"].waitForExistence(timeout:5))
+        let toggle = app.switches["opt.navigation"], done = app.buttons["runtimeDone"]
+        XCTAssertGreaterThan(done.frame.maxY,app.frame.height*0.85)
+        XCTAssertLessThan(done.frame.minY-app.buttons["languagePicker"].frame.maxY,120)
+        if app.frame.width > 600 {
+            XCTAssertTrue(app.buttons["languagePicker"].isHittable)
+            XCTAssertGreaterThan(app.switches["opt.audio"].frame.minX,toggle.frame.midX)
+            XCTAssertFalse(app.buttons["settingsScrollHint"].exists)
+        }
+        snapshot("runtime-settings-full-height")
+        done.tap()
+        app.buttons["trayToggle"].tap(); app.buttons["trayMore"].tap()
+        XCTAssertTrue(app.buttons["trayNotifications"].exists)
+        XCTAssertTrue(app.buttons["trayQuickSettings"].exists)
+        XCTAssertTrue(app.buttons["trayText"].exists)
+        XCTAssertTrue(app.buttons["trayPip"].exists)
+        XCTAssertTrue(app.buttons["trayScreenOff"].isHittable)
+        XCTAssertTrue(app.buttons["trayScreenOn"].isHittable)
+        XCTAssertTrue(app.buttons["trayPowerKey"].isHittable)
+        app.buttons["trayPowerKey"].tap()
+        app.buttons["trayScreenOff"].tap()
+        XCTAssertTrue(app.staticTexts["Screen-off requested · control continues"].exists)
+        app.buttons["trayScreenOn"].tap()
+        app.buttons["trayScreenOn"].tap() // Repeating on always sends on, regardless of the previous request.
+        XCTAssertFalse(app.staticTexts["Screen-off requested · control continues"].exists)
+        snapshot("tray-more-actions")
+    }
+    func testLandscapeHandlesDockInsideVideoViewport() {
+        let app = launch(mirror: true)
+        let surface = app.descendants(matching: .any).matching(identifier: "remoteSurface").firstMatch
+        let tray = app.buttons["trayToggle"], map = app.buttons["zoomMapExpand"]
+        let settings = app.buttons["runtimeSettings"]
+        let keyboard = app.buttons["keyboard"], controlKey = app.buttons["key.Ctrl"]
+        for orientation in [UIDeviceOrientation.landscapeLeft, .landscapeRight] {
+            XCUIDevice.shared.orientation = orientation
+            XCTAssertTrue(surface.waitForExistence(timeout: 10))
+            XCTAssertGreaterThan(surface.frame.width, surface.frame.height)
+            if !map.exists {
+                tray.tap()
+                app.buttons["trayZoomIn"].tap()
+                collapseOverview(app)
+            }
+            XCTAssertTrue(tray.exists && map.exists)
+            XCTAssertEqual(tray.frame.maxX, surface.frame.maxX, accuracy: 2)
+            XCTAssertEqual(map.frame.minX, surface.frame.minX, accuracy: 2)
+            XCTAssertEqual(map.frame.width, tray.frame.width, accuracy: 1)
+            XCTAssertLessThanOrEqual(tray.frame.maxX, settings.frame.minX)
+            XCTAssertTrue(settings.isHittable)
+
+            let priorRight = surface.frame.maxX
+            keyboard.tap()
+            XCTAssertTrue(controlKey.waitForExistence(timeout: 5))
+            XCTAssertLessThan(surface.frame.maxX, priorRight - 100)
+            XCTAssertEqual(tray.frame.maxX, surface.frame.maxX, accuracy: 2)
+            XCTAssertEqual(map.frame.minX, surface.frame.minX, accuracy: 2)
+            keyboard.tap()
+            XCTAssertTrue(controlKey.waitForNonExistence(timeout: 5))
+        }
+        settings.tap()
+        XCTAssertTrue(app.buttons["runtimeDone"].waitForExistence(timeout: 5))
+    }
+
+    func testLandscapeSettingsRemainReachable() {
+        let app = launch(mirror:true)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(app.buttons["runtimeSettings"].waitForExistence(timeout:15))
+        app.buttons["runtimeSettings"].tap()
+        XCTAssertTrue(app.buttons["runtimeDone"].waitForExistence(timeout:5))
+        if app.buttons["settingsScrollHint"].exists { app.buttons["settingsScrollHint"].tap() }
+        XCTAssertTrue(app.buttons["languagePicker"].isHittable)
+        XCTAssertTrue(app.buttons["runtimeDone"].isHittable)
+        snapshot("runtime-settings-landscape")
+        app.buttons["runtimeDone"].tap()
+        app.terminate()
+        let form = launch()
+        XCTAssertTrue(form.buttons["appSettings"].waitForExistence(timeout:15))
+        form.buttons["appSettings"].tap()
+        XCTAssertTrue(form.buttons["settingsDone"].waitForExistence(timeout:5))
+        if form.buttons["settingsScrollHint"].exists { form.buttons["settingsScrollHint"].tap() }
+        XCTAssertTrue(form.buttons["privacyPolicy"].isHittable)
+        XCTAssertTrue(form.buttons["settingsDone"].isHittable)
+        snapshot("application-settings-landscape")
+    }
+    func testTrayPreferencesSurviveRelaunch() {
+        var app = launch(mirror:true)
+        XCTAssertTrue(app.buttons["trayToggle"].waitForExistence(timeout:15))
+        app.buttons["trayToggle"].tap(); app.buttons["trayMore"].tap()
+        let handle = app.descendants(matching:.any).matching(identifier:"trayDragHandle").firstMatch
+        let start = handle.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5))
+        start.press(forDuration:0.05,thenDragTo:start.withOffset(CGVector(dx:-40,dy:20)))
+        app.buttons["trayPin"].tap()
+        let position = handle.frame
+        app.terminate()
+        app = launch(mirror:true,reset:false)
+        let restored = app.descendants(matching:.any).matching(identifier:"trayDragHandle").firstMatch
+        XCTAssertTrue(restored.waitForExistence(timeout:15))
+        XCTAssertFalse(app.buttons["trayToggle"].exists)
+        XCTAssertTrue(app.buttons["trayScreenOn"].isHittable)
+        XCTAssertEqual(restored.frame.minX,position.minX,accuracy:2)
+        XCTAssertEqual(restored.frame.minY,position.minY,accuracy:2)
+        snapshot("tray-preferences-restored")
+        app.buttons["trayPin"].tap(); app.buttons["trayMore"].tap(); app.buttons["trayToggle"].tap()
+        app.terminate()
+        app = launch(mirror:true,reset:false)
+        XCTAssertTrue(app.buttons["trayToggle"].waitForExistence(timeout:15))
+        XCTAssertFalse(app.buttons["trayScreenOn"].exists)
+        app.buttons["trayToggle"].tap()
+        XCTAssertEqual(app.buttons["trayMore"].label,"More")
+    }
+    func testViewOnlyDisablesRemoteActions() {
+        let app = launch(mirror:true,viewOnly:true)
+        XCTAssertTrue(app.buttons["trayToggle"].waitForExistence(timeout:15))
+        app.buttons["trayToggle"].tap(); app.buttons["trayMore"].tap()
+        for id in ["trayBack","trayHome","trayRecents","trayRotateLeft","trayRotateRight","trayNotifications","trayQuickSettings","trayText","trayScreenOff","trayScreenOn","trayPowerKey"] {
+            XCTAssertFalse(app.buttons[id].isEnabled,id)
+        }
+        XCTAssertTrue(app.buttons["trayFit"].isEnabled)
+    }
+}
