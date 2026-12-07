@@ -1,4 +1,5 @@
 import SwiftUI
+import GameController
 import ScrcpyCore
 
 enum ZoomCommand { case zoomIn, zoomOut, fit, actual }
@@ -112,6 +113,7 @@ struct RemoteCanvas: UIViewRepresentable {
     func makeUIView(context: Context) -> CanvasView {
         let view = CanvasView(model: model)
         model.cancelInput = { [weak view] in view?.cancelAll() }
+        model.togglePhoneInput = { [weak view] in view?.togglePhone() }
         model.zoomCommand = { [weak view] in view?.applyZoom($0) }
         return view
     }
@@ -134,6 +136,16 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     // Mouse / trackpad (desktop mode): buttons held, and keys held for auto-repeat.
     private var mouseButtons: UInt32 = 0, scrollRest = CGPoint.zero, resizeWork: DispatchWorkItem?, sentSize: [Int] = []
     private var heldKeys: [Int: (code: UInt32, meta: UInt32)] = [:], repeatTimer: Timer?
+    // Phone mode: the mouse and keyboard drive the phone's own screen (sidebar button); push left off its left edge to come back.
+    // ponytail: phone cursor x is estimated 1:1 from mouse counts (Android's mouse curve is flat at pointer_speed 0);
+    // tune exitPush if the exit fires early or needs too much push. Exact would need the cursor position from Android.
+    // ponytail: fixed gain; GameController deltas are raw mouse counts, slower than the iPad's accelerated pointer.
+    private static let phoneSize = CGSize(width: 2448, height: 1848), exitPush: CGFloat = 160, gain: CGFloat = 2
+    private var lastHover = CGPoint.zero, push: CGFloat = 0, phoneX: CGFloat = 0
+    private var phoneButtons: UInt8 = 0, pending = CGPoint.zero, wheelRest: Float = 0, wasLocked = false
+    private static var lockPointer = false, patched: Set<ObjectIdentifier> = []
+    private var observers: [NSObjectProtocol] = []
+    private var phoneMode: Bool { model?.phoneMode == true }
     override var inputView: UIView? { emptyKeyboard }
     override var canBecomeFirstResponder: Bool { true }
     var hasText: Bool { true }
@@ -167,6 +179,77 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
         scroll.allowedScrollTypesMask = .all; scroll.allowedTouchTypes = []; addGestureRecognizer(scroll)
         addInteraction(UIPointerInteraction(delegate: self))
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: .GCMouseDidBecomeCurrent, object: nil, queue: .main) { [weak self] note in (note.object as? GCMouse).map { self?.attach($0) } })
+        // A mouse that disconnects mid-click never reports the release.
+        observers.append(center.addObserver(forName: .GCMouseDidDisconnect, object: nil, queue: .main) { [weak self] _ in if self?.phoneMode == true { self?.leavePhone() } })
+        observers.append(center.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { [weak self] note in
+            // The system drops the lock on app switch or when the window stops being full screen.
+            guard let self, let scene = self.window?.windowScene, note.object as? UIWindowScene === scene else { return }
+            let locked = scene.pointerLockState?.isLocked == true
+            if self.phoneMode && self.wasLocked && !locked { self.leavePhone() }
+            self.wasLocked = locked
+        })
+        GCMouse.current.map(attach)
+    }
+    private func attach(_ mouse: GCMouse) {
+        guard let input = mouse.mouseInput else { return }
+        input.mouseMovedHandler = { [weak self] _, dx, dy in self?.moved(CGFloat(dx) * Self.gain, CGFloat(-dy) * Self.gain) }  // GC deltas are y-up
+        for (button, bit) in [(input.leftButton, UInt8(1)), (input.rightButton, 2), (input.middleButton, 4)] {
+            button?.pressedChangedHandler = { [weak self] _, _, pressed in
+                guard let self, self.phoneMode else { return }
+                if pressed { self.phoneButtons |= bit } else { self.phoneButtons &= ~bit }
+                self.model?.phoneMouse(buttons: self.phoneButtons, dx: 0, dy: 0)
+            }
+        }
+        input.scroll.yAxis.valueChangedHandler = { [weak self] _, value in
+            guard let self, self.phoneMode else { return }
+            self.wheelRest += value; let notches = Int(self.wheelRest.rounded(.towardZero))
+            if notches != 0 { self.wheelRest -= Float(notches); self.model?.phoneMouse(buttons: self.phoneButtons, dx: 0, dy: 0, wheel: notches) }
+        }
+    }
+    private func moved(_ dx: CGFloat, _ dy: CGFloat) {
+        guard phoneMode else { return }
+        guard model?.phoneAvailable == true else { leavePhone(); return }
+        phoneX = min(Self.phoneSize.width, max(0, phoneX + dx))
+        push = phoneX == 0 && dx < 0 ? push - dx : dx > 0 ? 0 : push
+        if push > Self.exitPush { leavePhone(); return }
+        pending.x += dx; pending.y += dy
+        let ix = Int(pending.x.rounded(.towardZero)), iy = Int(pending.y.rounded(.towardZero))
+        guard ix != 0 || iy != 0 else { return }
+        pending.x -= CGFloat(ix); pending.y -= CGFloat(iy)
+        model?.phoneMouse(buttons: phoneButtons, dx: ix, dy: iy)
+    }
+    func togglePhone() { if phoneMode { leavePhone() } else { enterPhone() } }
+    private func enterPhone() {
+        guard desktop, model?.ready == true, model?.phoneAvailable == true else { return }
+        cancelAll()
+        // HOVER_EXIT so DeX stops drawing its cursor while the phone has the mouse; the next hover brings it back.
+        if let p = remote(lastHover) { model?.mouse(10, x: p.x, y: p.y, actionButton: 0, buttons: 0) }
+        model?.phoneMode = true; model?.phoneScreenOn()
+        becomeFirstResponder()  // keys only reach pressesBegan while the canvas is first responder
+        push = 0; phoneX = 0; pending = .zero; phoneButtons = 0; wheelRest = 0
+        // Start the phone cursor at its left edge, half way down. Separate reports: merged, the offset would clamp away.
+        model?.phoneReport(Control.uhidMouse(buttons: 0, dx: -32767, dy: -32767))
+        model?.phoneReport(Control.uhidMouse(buttons: 0, dx: 0, dy: Int(Self.phoneSize.height / 2)))
+        setPointerLock(true)
+    }
+    private func leavePhone() {
+        releaseKeys()  // still routed to the phone
+        if phoneButtons != 0 { phoneButtons = 0; model?.phoneMouse(buttons: 0, dx: 0, dy: 0) }
+        model?.phoneMode = false; push = 0
+        setPointerLock(false)
+    }
+    /// SwiftUI has no pointer-lock modifier, so give the root hosting controller's own class a prefersPointerLocked, once.
+    private func setPointerLock(_ on: Bool) {
+        Self.lockPointer = on
+        guard let root = window?.rootViewController else { return }
+        let cls: AnyClass = type(of: root), selector = #selector(getter: UIViewController.prefersPointerLocked)
+        if Self.patched.insert(ObjectIdentifier(cls)).inserted, let method = class_getInstanceMethod(UIViewController.self, selector) {
+            let block: @convention(block) (AnyObject) -> Bool = { _ in CanvasView.lockPointer }
+            class_addMethod(cls, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method))
+        }
+        root.setNeedsUpdateOfPrefersPointerLocked()
     }
     private var desktop: Bool { model?.profile.desktop == true }
     // DeX draws its own cursor.
@@ -176,11 +259,13 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
         return (min(width - 1, max(0, Int((p.x - frame.minX) * CGFloat(width) / frame.width))), min(height - 1, max(0, Int((p.y - frame.minY) * CGFloat(height) / frame.height))))
     }
     @objc private func hovered(_ hover: UIHoverGestureRecognizer) {
+        guard !phoneMode else { return }
+        lastHover = hover.location(in: self)
         guard mouseButtons == 0, [.began, .changed].contains(hover.state), let p = remote(hover.location(in: self)) else { return }
         model?.mouse(7, x: p.x, y: p.y, actionButton: 0, buttons: 0)
     }
     @objc private func scrolled(_ pan: UIPanGestureRecognizer) {
-        guard let p = remote(pan.location(in: self)) else { return }
+        guard !phoneMode, let p = remote(pan.location(in: self)) else { return }
         // ~30 pt of trackpad travel per wheel notch; keep the remainder so slow scrolls still move.
         let t = pan.translation(in: self); pan.setTranslation(.zero, in: self)
         scrollRest.x += t.x / 30; scrollRest.y += t.y / 30
@@ -193,6 +278,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     /// Sends a press or release per changed button, else a move. Returns the touches that are not mouse.
     private func mouse(_ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool = false) -> Set<UITouch> {
         let pointer = touches.filter { $0.type == .indirectPointer }
+        if phoneMode { return touches.subtracting(pointer) }  // GCMouse handles buttons on the phone
         guard let touch = pointer.first, let p = remote(touch.location(in: self)) else { return touches.subtracting(pointer) }
         let now = ended ? 0 : UInt32(event?.buttonMask.rawValue ?? 1) & 7, old = mouseButtons
         for bit in [UInt32(1), 2, 4] where (now ^ old) & bit != 0 {
@@ -228,7 +314,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     }
 
     func teardown() {
-        cancelAll()
+        cancelAll(); observers.forEach(NotificationCenter.default.removeObserver)
         display.setOverviewVisible(false)
     }
 
@@ -347,6 +433,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         becomeFirstResponder()
         let touches = mouse(touches, event); guard !touches.isEmpty else { return }
+        if phoneMode { leavePhone() }  // touching the iPad brings input back to DeX
         let content = displayedRect
         if touches.contains(where: { content.contains($0.location(in: self)) }) {
             zoomMap.remoteTouchBegan()
@@ -404,6 +491,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     // iPadOS swallows key-ups when it takes focus (Cmd-Tab, Spotlight, sheets), so drop held keys then.
     override func resignFirstResponder() -> Bool { cancelAll(); return super.resignFirstResponder() }
     func cancelAll() {
+        if phoneMode { leavePhone() }
         releaseMouse(); releaseKeys()
         let active = fingers.values; fingers.removeAll()
         for finger in active where finger.sent && !finger.handled { emit(1,finger) }
@@ -428,6 +516,11 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
         for press in presses {
             guard let key = press.key, let code = Self.androidKey(Int(key.keyCode.rawValue)) else { continue }
             let meta = Self.meta(key.modifierFlags), hid = Int(key.keyCode.rawValue)
+            // iPadOS keeps Cmd-H for itself and the Folio has no Esc, so on the phone: Cmd-. / Cmd-[ / Cmd-Delete (or Esc)
+            // is Back and Cmd-Return is Home. Alt-Tab (Recents) passes through as is.
+            if phoneMode, let action = hid == 41 ? 4 : meta & 0x30000 == 0 ? nil : [55: 4, 47: 4, 42: 4, 40: 3][hid] {
+                model?.key(UInt32(action)); handled = true; continue
+            }
             if desktop {
                 // Real down/up so DeX sees held modifiers (Alt+Tab, Ctrl+drag) and a bare Cmd opens the app drawer.
                 model?.keyEvent(0, code: code, meta: meta); heldKeys[hid] = (code, meta)

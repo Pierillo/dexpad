@@ -104,4 +104,10 @@ final class ProtocolTests: XCTestCase {
         XCTAssertThrowsError(try identity.adbPublicKey(name:String(repeating:"x",count:121)))
     }
 
+    func testUhidMouseMessages() {
+        let create = Control.uhidMouseCreate()
+        XCTAssertEqual(Array(create.prefix(8)), [12, 0, 2, 0x18, 0xd1, 0x4e, 0xe7, 12])
+        XCTAssertEqual(create.count, 8 + 12 + 2 + 64)
+        XCTAssertEqual(Array(Control.uhidMouse(buttons: 1, dx: -2, dy: 40000, wheel: -1)), [13, 0, 2, 0, 6, 1, 0xfe, 0xff, 0xff, 0x7f, 0xff])
+    }
 }

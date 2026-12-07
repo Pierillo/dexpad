@@ -71,6 +71,7 @@ private final class ProfileStore {
     private let usbMonitor = NWPathMonitor(requiredInterfaceType: .wiredEthernet)
     private var usbScanning = false
     var cancelInput: (() -> Void)?
+    var togglePhoneInput: (() -> Void)?
     var resetModifiers: (() -> Void)?
     var zoomCommand: ((ZoomCommand) -> Void)?
     override init() {
@@ -254,7 +255,7 @@ private final class ProfileStore {
         } catch { notice = userMessage(error) }
     }
     func disconnect(message: String? = nil) {
-        cancelInput?(); resetModifiers?(); let old = session; session = nil; generation = UUID(); active = false; ready = false; remoteScreenOff = false; keyboardVisible = false
+        cancelInput?(); resetModifiers?(); phoneMode = false; let old = session; session = nil; generation = UUID(); active = false; ready = false; remoteScreenOff = false; keyboardVisible = false
         if pipActive || pipStarting { pipController?.stopPictureInPicture() }
         pipActive = false; pipStarting = false; pipController = nil
         audio?.stop(); audio = nil; renderer.stop(); old?.disconnect(); UIApplication.shared.isIdleTimerDisabled = false
@@ -262,8 +263,18 @@ private final class ProfileStore {
     }
     func orientation(_ landscape: Bool) { guard self.landscape != landscape else { return }; cancelInput?(); resetModifiers?(); self.landscape = landscape; session?.orientation(landscape: landscape) }
     func rotate(right: Bool) { cancelInput?(); session?.rotate(right: right) }
-    func key(_ code: UInt32, meta: UInt32 = 0) { if !profile.viewOnly { session?.key(code, meta: meta) } }
-    func keyEvent(_ action: UInt8, code: UInt32, meta: UInt32, repeat count: UInt32 = 0) { if !profile.viewOnly { session?.send(Control.key(action: action, code: code, meta: meta, repeat: count)) } }
+    /// Set by the canvas while the mouse and keyboard drive the phone's own screen; keys follow it there.
+    @Published var phoneMode = false
+    var phoneAvailable: Bool { session?.phoneReady == true }
+    func key(_ code: UInt32, meta: UInt32 = 0) { if phoneMode { session?.sendPhone(Control.chord(code, meta: meta)) } else if !profile.viewOnly { session?.key(code, meta: meta) } }
+    func keyEvent(_ action: UInt8, code: UInt32, meta: UInt32, repeat count: UInt32 = 0) {
+        let bytes = Control.key(action: action, code: code, meta: meta, repeat: count)
+        if phoneMode { session?.sendPhone(bytes) } else if !profile.viewOnly { session?.send(bytes) }
+    }
+    func phoneReport(_ bytes: Data) { session?.sendPhone(bytes) }
+    func phoneMouse(buttons: UInt8, dx: Int, dy: Int, wheel: Int = 0) { session?.phoneMouse(buttons: buttons, dx: dx, dy: dy, wheel: wheel) }
+    /// The phone's panel has to be lit to use it; this also stops the watchdog from turning it off again.
+    func phoneScreenOn() { remoteScreenOff = false; session?.setDisplayPower(true) }
     func mouse(_ action: UInt8, x: Int, y: Int, actionButton: UInt32, buttons: UInt32) { session?.send(Control.touch(action: action, pointer: Control.mousePointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: action == 1 ? 0 : 1, actionButton: actionButton, buttons: buttons)) }
     func scroll(x: Int, y: Int, h: Double, v: Double) { session?.send(Control.scroll(x: x, y: y, width: videoWidth, height: videoHeight, h: h, v: v)) }
     func resizeDisplay(width: Int, height: Int) { session?.resizeDisplay(width: width, height: height) }

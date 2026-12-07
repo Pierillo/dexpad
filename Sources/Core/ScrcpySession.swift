@@ -33,7 +33,11 @@ public final class ScrcpySession {
     private var connection: AdbConnection?, control: AdbStream?, settings: RemoteSettings?
     private var videoShell: AdbStream?, audioShell: AdbStream?, audioStream: AdbStream?, microphoneShell: AdbStream?, microphoneStream: AdbStream?
     private var closing = false, panelOff = false, connected = false, rendered = false, microphoneUploaded = false
-    private var audioEpoch = 0, microphoneEpoch = 0, controlPending = 0, micPending = 0
+    private var audioEpoch = 0, microphoneEpoch = 0, controlPending = 0, micPending = 0, phonePending = 0
+    // Second, control-only server on the phone's own display (0): mouse and keys cross over to it from DeX.
+    private var phone: AdbStream?, phoneShell: AdbStream?, phoneLink: AdbConnection?
+    private var phoneReports: [(buttons: UInt8, dx: Int, dy: Int, wheel: Int)] = [], phoneDraining = false
+    private let phoneQueue = DispatchQueue(label: "scrcpy.phone")
     private var audioQueue = DispatchQueue(label: "scrcpy.audio.settings"), micQueue = DispatchQueue(label: "scrcpy.mic.settings")
     private let controlQueue = DispatchQueue(label: "scrcpy.control"), pcmQueue = DispatchQueue(label: "scrcpy.mic.pcm")
     private let id = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
@@ -98,7 +102,7 @@ public final class ScrcpySession {
             // keep_active only reaches the DeX display group, so screen_off_timeout (restored by scrcpy on exit) keeps the phone itself
             // from timing out and locking; scrcpy keeps the panel off; the watchdog covers fold/power sleep.
             // Started before the first frame, because a phone that is already asleep never sends one.
-            if profile.desktop { setDisplayPower(false); watchSleep() }
+            if profile.desktop { setDisplayPower(false); watchSleep(); startPhone() }
             Thread.detachNewThread { [weak self] in do { while self?.active == true { _ = try channel.readChunk() } } catch { if self?.active == true { self?.fail(error) } } }
         }
         let name = String(decoding: try video.read(64), as: UTF8.self).replacingOccurrences(of: "\0", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -121,6 +125,70 @@ public final class ScrcpySession {
             if !frame.config && lock.withValue({ !rendered }) {
                 lock.withValue { rendered = true }; onReady?(name)
             }
+        }
+    }
+    private func startPhone() {
+        Thread.detachNewThread { [weak self] in
+            guard let self else { return }
+            var shell: AdbStream?, stream: AdbStream?
+            do {
+                // Its own TCP connection: each write waits for the phone's acknowledgement, and on the shared
+                // connection those queue behind video frames, which made the cursor lag.
+                let profile = self.lock.withValue { self.profile }
+                let adb = try AdbConnection(host: profile.host, port: profile.port, identity: self.identity, clientName: self.clientName, proxy: profile.proxy)
+                guard self.lock.withValue({ () -> Bool in guard !self.closing else { return false }; self.phoneLink = adb; return true }) else { adb.close(); return }
+                try adb.connect()
+                // serverPath, not videoPath: the DeX server's cleanup=true deletes its own JAR.
+                let scid = String(format: "%08x", UInt32.random(in: 1...0x7fffffff))
+                shell = try adb.open("shell:" + self.owned("CLASSPATH=\(self.serverPath) app_process / com.genymobile.scrcpy.Server 5.0.1 scid=\(scid) tunnel_forward=true video=false audio=false control=true cleanup=false power_on=false clipboard_autosync=false send_device_meta=false"))
+                self.drain(shell!, name: "Phone")
+                stream = try self.openSocket(adb, name: "scrcpy_" + scid)
+                guard try stream!.read(1)[0] == 0 else { throw ScrcpyError.message("Invalid phone handshake") }
+                try stream!.write(Control.uhidMouseCreate())
+                let kept = self.lock.withValue { () -> Bool in guard !self.closing else { return false }; self.phone = stream; self.phoneShell = shell; return true }
+                guard kept else { shell?.close(); stream?.close(); return }
+                while self.active { _ = try stream!.readChunk() }
+            } catch {
+                if self.active { self.onWarning?("Phone input unavailable: \(error.localizedDescription)") }
+            }
+            shell?.close(); stream?.close()
+            self.dropPhone()
+        }
+    }
+    private func dropPhone() {
+        let (streams, link) = lock.withValue { () -> ([AdbStream], AdbConnection?) in
+            defer { phone = nil; phoneShell = nil; phoneLink = nil }; return ([phone, phoneShell].compactMap { $0 }, phoneLink)
+        }
+        streams.forEach { $0.close() }; link?.close()
+    }
+    public var phoneReady: Bool { lock.withValue { phone != nil && !closing } }
+    /// Best effort: a failure here drops phone input but leaves the DeX session running.
+    public func sendPhone(_ bytes: Data) {
+        guard let stream = lock.withValue({ () -> AdbStream? in guard !closing, phonePending < 256, let phone else { return nil }; phonePending += 1; return phone }) else { return }
+        phoneQueue.async { [weak self] in
+            defer { self?.lock.withValue { self?.phonePending -= 1 } }
+            do { try stream.write(bytes) } catch { self?.dropPhone() }
+        }
+    }
+    /// Mouse reports for the phone. Each ADB write waits for the previous one's acknowledgement, so moves that
+    /// pile up meanwhile merge into one report; a button change starts a new report so clicks are never merged away.
+    public func phoneMouse(buttons: UInt8, dx: Int, dy: Int, wheel: Int = 0) {
+        let start = lock.withValue { () -> Bool in
+            guard !closing, phone != nil else { return false }
+            if let last = phoneReports.last, last.buttons == buttons {
+                phoneReports[phoneReports.count - 1] = (buttons, last.dx + dx, last.dy + dy, last.wheel + wheel)
+            } else { phoneReports.append((buttons, dx, dy, wheel)) }
+            guard !phoneDraining else { return false }; phoneDraining = true; return true
+        }
+        guard start else { return }
+        phoneQueue.async { [weak self] in
+            while let self, let stream = self.lock.withValue({ self.phone }),
+                  let r = self.lock.withValue({ () -> (buttons: UInt8, dx: Int, dy: Int, wheel: Int)? in
+                      if self.phoneReports.isEmpty { self.phoneDraining = false; return nil }; return self.phoneReports.removeFirst() }) {
+                do { try stream.write(Control.uhidMouse(buttons: r.buttons, dx: r.dx, dy: r.dy, wheel: r.wheel)) } catch { self.dropPhone() }
+            }
+            // Only reached early when the phone channel is gone; then nothing will drain the rest.
+            self?.lock.withValue { if self?.phone == nil { self?.phoneDraining = false; self?.phoneReports.removeAll() } }
         }
     }
     private func openSocket(_ adb: AdbConnection, name: String) throws -> AdbStream {
@@ -273,10 +341,10 @@ public final class ScrcpySession {
     public func disconnect(graceful: Bool = true) {
         let owned: (AdbConnection?, RemoteSettings?, [AdbStream], Bool)? = lock.withValue {
             guard !closing else { return nil }; closing = true; audioEpoch += 1; microphoneEpoch += 1
-            return (connection, settings, [audioShell, audioStream, microphoneShell, microphoneStream].compactMap { $0 }, panelOff)
+            return (connection, settings, [audioShell, audioStream, microphoneShell, microphoneStream, phone, phoneShell].compactMap { $0 }, panelOff)
         }
         guard let owned else { return }
-        owned.2.forEach { $0.close() }
+        owned.2.forEach { $0.close() }; lock.withValue { phoneLink }?.close()
         if !graceful { owned.1?.cancel(); owned.0?.close(); return }
         DispatchQueue.global().async { [self] in
             owned.1?.finish()

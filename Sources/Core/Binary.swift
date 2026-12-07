@@ -102,6 +102,22 @@ public enum Control {
     }
     /// Resize a flex_display virtual display (scrcpy TYPE_RESIZE_DISPLAY).
     public static func resizeDisplay(width: Int, height: Int) -> Data { var out = Data([21]); out.appendBE(UInt16(clamping: width)); out.appendBE(UInt16(clamping: height)); return out }
+    /// Virtual HID mouse (scrcpy UHID_CREATE) for the phone's own screen. Android draws a real cursor on display 0
+    /// for it, even while DeX runs on a virtual display. Report: 3 buttons, 16-bit X/Y, 8-bit wheel.
+    public static func uhidMouseCreate(id: UInt16 = 2) -> Data {
+        let descriptor: [UInt8] = [0x05,0x01,0x09,0x02,0xA1,0x01,0x09,0x01,0xA1,0x00,0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x95,0x03,0x75,0x01,0x81,0x02,0x95,0x01,0x75,0x05,0x81,0x03,
+                                   0x05,0x01,0x09,0x30,0x09,0x31,0x16,0x01,0x80,0x26,0xFF,0x7F,0x75,0x10,0x95,0x02,0x81,0x06,0x09,0x38,0x15,0x81,0x25,0x7F,0x75,0x08,0x95,0x01,0x81,0x06,0xC0,0xC0]
+        let name = Data("DexPad mouse".utf8)
+        var out = Data([12]); out.appendBE(id); out.appendBE(UInt16(0x18d1)); out.appendBE(UInt16(0x4ee7)); out.append(UInt8(name.count)); out += name
+        out.appendBE(UInt16(descriptor.count)); out += descriptor; return out
+    }
+    /// UHID_INPUT for the mouse above; HID report fields are little-endian.
+    public static func uhidMouse(id: UInt16 = 2, buttons: UInt8, dx: Int, dy: Int, wheel: Int = 0) -> Data {
+        // The descriptor's logical range is ±32767 and ±127.
+        let x = UInt16(bitPattern: Int16(max(-32767, min(32767, dx)))), y = UInt16(bitPattern: Int16(max(-32767, min(32767, dy))))
+        var out = Data([13]); out.appendBE(id); out.appendBE(UInt16(6))
+        out += [buttons & 7, UInt8(x & 0xff), UInt8(x >> 8), UInt8(y & 0xff), UInt8(y >> 8), UInt8(bitPattern: Int8(max(-127, min(127, wheel))))]; return out
+    }
 }
 
 public struct VideoFrame {

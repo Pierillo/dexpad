@@ -4,13 +4,19 @@ struct MirrorView: View {
     @ObservedObject var model: AppModel
     let showSettings: () -> Void, showText: () -> Void
     @State private var confirmDisconnect = false
+    @State private var showHelp = false
     private func icon(_ symbol: String, name: String, id: String, action: @escaping () -> Void) -> some View {
-        Button(action:action) { Image(systemName:symbol).font(.system(size:19,weight:.medium)).frame(width:42,height:42).foregroundStyle(id == "keyboard" && model.keyboardVisible ? Theme.accent : .white).background(Theme.card).clipShape(RoundedRectangle(cornerRadius:10)) }.accessibilityLabel(name).accessibilityIdentifier(id)
+        Button(action:action) { Image(systemName:symbol).font(.system(size:19,weight:.medium)).frame(width:42,height:42).foregroundStyle((id == "keyboard" && model.keyboardVisible) || (id == "phoneMode" && model.phoneMode) ? Theme.accent : .white).background(Theme.card).clipShape(RoundedRectangle(cornerRadius:10)) }.accessibilityLabel(name).accessibilityIdentifier(id)
     }
     private var back: some View { icon("chevron.left",name:L("返回","Back"),id:"navBack") { model.key(4) } }
     private var home: some View { icon("house",name:"Home",id:"navHome") { model.key(3) } }
     private var recent: some View { icon("square.on.square",name:L("最近任务","Recents"),id:"navRecent") { model.key(187) } }
     private var keyboard: some View { icon("keyboard",name:L("虚拟键盘","Virtual keyboard"),id:"keyboard") { model.toggleKeyboard() } }
+    private var phone: some View { icon("iphone", name: L("手机屏幕", "Phone screen"), id: "phoneMode") { model.togglePhoneInput?() } }
+    private var help: some View {
+        icon("questionmark.circle", name: L("快捷键", "Keyboard shortcuts"), id: "shortcutHelp") { model.cancelInput?(); showHelp = true }
+            .popover(isPresented: $showHelp) { ShortcutHelp() }
+    }
     private var settings: some View { icon("gearshape",name:L("远控设置","Remote settings"),id:"runtimeSettings",action:showSettings) }
     private var status: some View {
         Text((model.ready ? "● " : "") + model.status + (model.deviceName.isEmpty ? "" : "\n"+model.deviceName))
@@ -34,13 +40,13 @@ struct MirrorView: View {
                         status.frame(width:44).padding(.vertical,22)
                         canvas.frame(maxWidth:.infinity,maxHeight:.infinity)
                         if model.keyboardVisible && !model.profile.viewOnly { VirtualKeyboard(model:model,showText:showText,compact:true).frame(width:min(380,geometry.size.width*0.45)) }
-                        VStack(spacing:7) { Spacer(minLength:0); if model.profile.showNavigation { back; home; recent }; keyboard.disabled(model.profile.viewOnly); settings; Spacer(minLength:0) }.padding(.vertical,8)
+                        VStack(spacing:7) { Spacer(minLength:0); if model.profile.showNavigation { back; home; recent }; keyboard.disabled(model.profile.viewOnly); if model.profile.desktop { phone; help }; settings; Spacer(minLength:0) }.padding(.vertical,8)
                     }.padding(.horizontal,5)
                 } else {
                     canvas.frame(maxWidth:.infinity,maxHeight:.infinity)
                     if model.keyboardVisible && !model.profile.viewOnly { VirtualKeyboard(model:model,showText:showText).padding(.horizontal,4).padding(.top,4) }
                     ZStack {
-                        HStack { status.frame(width:74); Spacer(); HStack(spacing:4) { keyboard.disabled(model.profile.viewOnly); settings } }
+                        HStack { status.frame(width:74); Spacer(); HStack(spacing:4) { keyboard.disabled(model.profile.viewOnly); if model.profile.desktop { phone; help }; settings } }
                         if model.profile.showNavigation { HStack(spacing:4) { back; home; recent } }
                     }.frame(height:50).padding(.horizontal,6).padding(.top,3)
                 }
@@ -58,5 +64,29 @@ struct MirrorView: View {
                                 action: { confirmDisconnect = false; model.disconnect() })
                 }
             }
+    }
+}
+
+/// What the phone and DeX keys do; iPadOS keeps some Cmd shortcuts for itself, so DexPad maps its own.
+private struct ShortcutHelp: View {
+    private let sections: [(String, [(String, String)])] = [
+        ("Phone screen", [("Phone button", "Mouse and keyboard control the phone's own screen"),
+                          ("Push left off its edge, or tap the iPad", "Back to DeX"),
+                          ("⌘ .   ⌘ [   ⌘ ⌫", "Back"), ("⌘ ↩", "Home"), ("⌥ Tab", "Recent apps")]),
+        ("DeX", [("⌥ Tab", "Switch windows"), ("⌘ alone", "App drawer"),
+                 ("Ctrl, ⌥, ⌘ shortcuts", "Passed to the app in DeX")]),
+        ("Kept by iPadOS", [("⌘ H   ⌘ Tab   ⌘ Space", "Never reach the phone")]),
+    ]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(sections, id: \.0) { title, rows in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title).font(.headline)
+                    ForEach(rows, id: \.0) { keys, action in
+                        HStack(alignment: .top) { Text(keys).font(.system(.body, design: .monospaced)).frame(width: 190, alignment: .leading); Text(action).foregroundStyle(.secondary) }
+                    }
+                }
+            }
+        }.padding(20).frame(width: 480)
     }
 }
