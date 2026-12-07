@@ -1,6 +1,6 @@
 # DexPad
 
-Use an iPad as the screen, keyboard and trackpad for Samsung DeX running on a Galaxy phone. Plug the phone into the iPad with a USB-C cable and the DeX desktop appears full screen on the iPad, with the phone's own screen turned off.
+Use an iPad as the screen, keyboard and trackpad for Samsung DeX running on a Galaxy phone. Plug the phone into the iPad with a USB-C cable and the DeX desktop appears full screen on the iPad, with the phone's own screen turned off (or used as a second screen; see phone screen mode).
 
 <img src="docs/assets/dexpad.jpg" width="600" alt="DeX from a Galaxy Z Fold 8 on an iPad with a keyboard, showing the phone's camera view">
 
@@ -15,6 +15,7 @@ DexPad is a fork of [scrcpy-ios](https://github.com/moteng-network/scrcpy-ios), 
 - Hardware keyboard with real key down/up, modifiers, caps lock and auto-repeat: Ctrl/Alt/Cmd shortcuts, Alt-Tab and arrow keys work in DeX.
 - Trackpad or mouse acts as a real Android mouse: hover, left/right/middle click, two-finger scroll. The iPad pointer is hidden so only the DeX cursor shows.
 - Resizes DeX when the iPad rotates or its window changes size.
+- **Phone screen mode:** the phone button in the side column hands the mouse and keyboard to the phone's own screen, next to DeX. Push the mouse off its left edge, or touch the iPad, to come back. Cmd-. is Back, Cmd-Return is Home; the ? button lists all shortcuts. Turn off the iPad's Cursor and Keyboard (Universal Control) first, or the mouse stutters.
 - **Plug and go over USB-C.** The phone shares a network link over the cable (USB tethering) and the app finds it and connects. No Wi-Fi is needed.
 - Also works over Wi-Fi by typing the phone's address.
 

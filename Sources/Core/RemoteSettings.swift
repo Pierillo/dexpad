@@ -8,13 +8,14 @@ final class RemoteSettings {
     private var stopping = false
     init(connection: AdbConnection, serverPath: String, videoPath: String, micPath: String, warning: @escaping (String) -> Void, failure: @escaping (Error) -> Void) throws {
         let command = """
-        a=$(settings get system accelerometer_rotation </dev/null); r=$(settings get system user_rotation </dev/null); v=$(settings get global stay_on_while_plugged_in </dev/null); t=$(settings get system screen_off_timeout </dev/null);
+        a=$(settings get system accelerometer_rotation </dev/null); r=$(settings get system user_rotation </dev/null); v=$(settings get global stay_on_while_plugged_in </dev/null); t=$(settings get system screen_off_timeout </dev/null); k=$(settings get secure show_ime_with_hard_keyboard </dev/null); kd=0;
         s=$(wm size </dev/null | tail -n 1); s=${s##*: }; w=${s%x*}; h=${s#*x}; sdk=$(getprop ro.build.version.sdk </dev/null); rd=0; wd=0; manual=;
         restore_rotation(){ manual=; if [ "$rd" = 1 ]; then if [ "$r" = null ]; then settings delete system user_rotation </dev/null; else settings put system user_rotation "$r" </dev/null; fi; if [ "$a" = null ]; then settings delete system accelerometer_rotation </dev/null; else settings put system accelerometer_rotation "$a" </dev/null; fi; rd=0; fi; };
         restore_awake(){ if [ "$wd" = 1 ]; then if [ "$v" = null ]; then settings delete global stay_on_while_plugged_in </dev/null; else settings put global stay_on_while_plugged_in "$v" </dev/null; fi; wd=0; fi; };
+        restore_ime(){ if [ "$kd" = 1 ]; then if [ "$k" = null ]; then settings delete secure show_ime_with_hard_keyboard </dev/null; else settings put secure show_ime_with_hard_keyboard "$k" </dev/null; fi; kd=0; fi; };
         apply_rotation(){ rd=1; if [ "$sdk" -ge 29 ]; then wm user-rotation lock "$1" </dev/null; else settings put system accelerometer_rotation 0 </dev/null; settings put system user_rotation "$1" </dev/null; fi; };
-        trap 'restore_rotation; restore_awake; [ "$t" = null ] || settings put system screen_off_timeout "$t" </dev/null; rm -f \(serverPath) \(videoPath) \(micPath)' EXIT; trap 'exit' HUP INT TERM; echo READY;
-        while IFS= read -r d; do case "$d" in q) break;; r) restore_rotation;; w0) restore_awake;; w1) wd=1; settings put global stay_on_while_plugged_in 7 </dev/null;;
+        trap 'restore_rotation; restore_awake; restore_ime; [ "$t" = null ] || settings put system screen_off_timeout "$t" </dev/null; rm -f \(serverPath) \(videoPath) \(micPath)' EXIT; trap 'exit' HUP INT TERM; echo READY;
+        while IFS= read -r d; do case "$d" in q) break;; r) restore_rotation;; w0) restore_awake;; w1) wd=1; settings put global stay_on_while_plugged_in 7 </dev/null;; k0) restore_ime;; k1) kd=1; settings put secure show_ime_with_hard_keyboard 0 </dev/null;;
         0|1) manual=; if [ "$w" -gt "$h" ]; then d=$((1-d)); fi; apply_rotation "$d";;
         L|R) rd=1; if [ -n "$manual" ]; then c=$manual; elif [ "$sdk" -ge 29 ]; then wm user-rotation lock </dev/null; c=$(trap - EXIT HUP INT TERM; settings get system user_rotation </dev/null); else c=$(trap - EXIT HUP INT TERM; dumpsys input </dev/null | sed -n 's/.*SurfaceOrientation: *\\([0-3]\\).*/\\1/p' | head -n 1); fi;
         case "$c" in 0|1|2|3) if [ "$d" = L ]; then c=$(((c+3)%4)); else c=$(((c+1)%4)); fi; apply_rotation "$c"; manual=$c;; *) restore_rotation; echo ROTATION_FAILED;; esac;; esac; echo APPLIED:$d; done

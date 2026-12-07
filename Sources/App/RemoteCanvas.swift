@@ -226,7 +226,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
         cancelAll()
         // HOVER_EXIT so DeX stops drawing its cursor while the phone has the mouse; the next hover brings it back.
         if let p = remote(lastHover) { model?.mouse(10, x: p.x, y: p.y, actionButton: 0, buttons: 0) }
-        model?.phoneMode = true; model?.phoneScreenOn()
+        model?.phoneMode = true; model?.phoneScreenOn(); model?.setPhoneKeyboard(true)
         becomeFirstResponder()  // keys only reach pressesBegan while the canvas is first responder
         push = 0; phoneX = 0; pending = .zero; phoneButtons = 0; wheelRest = 0
         // Start the phone cursor at its left edge, half way down. Separate reports: merged, the offset would clamp away.
@@ -237,7 +237,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     private func leavePhone() {
         releaseKeys()  // still routed to the phone
         if phoneButtons != 0 { phoneButtons = 0; model?.phoneMouse(buttons: 0, dx: 0, dy: 0) }
-        model?.phoneMode = false; push = 0
+        model?.setPhoneKeyboard(false); model?.phoneMode = false; push = 0
         setPointerLock(false)
     }
     /// SwiftUI has no pointer-lock modifier, so give the root hosting controller's own class a prefersPointerLocked, once.

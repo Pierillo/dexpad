@@ -274,6 +274,7 @@ private final class ProfileStore {
     func phoneReport(_ bytes: Data) { session?.sendPhone(bytes) }
     func phoneMouse(buttons: UInt8, dx: Int, dy: Int, wheel: Int = 0) { session?.phoneMouse(buttons: buttons, dx: dx, dy: dy, wheel: wheel) }
     /// The phone's panel has to be lit to use it; this also stops the watchdog from turning it off again.
+    func setPhoneKeyboard(_ on: Bool) { session?.setPhoneKeyboard(on) }
     func phoneScreenOn() { remoteScreenOff = false; session?.setDisplayPower(true) }
     func mouse(_ action: UInt8, x: Int, y: Int, actionButton: UInt32, buttons: UInt32) { session?.send(Control.touch(action: action, pointer: Control.mousePointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: action == 1 ? 0 : 1, actionButton: actionButton, buttons: buttons)) }
     func scroll(x: Int, y: Int, h: Double, v: Double) { session?.send(Control.scroll(x: x, y: y, width: videoWidth, height: videoHeight, h: h, v: v)) }
@@ -293,7 +294,9 @@ private final class ProfileStore {
         cancelInput?(); remoteScreenOff = false; session?.pressPowerKey()
     }
     func navigate(_ edge: Int) { switch edge { case 0,1: key(4); case 2: key(3); default: expandSettings() } }
-    func text(_ text: String) { do { try session?.paste(text) } catch { notice = userMessage(error) } }
+    func text(_ text: String) {
+        do { if phoneMode { session?.sendPhone(try Control.paste(text)) } else { try session?.paste(text) } } catch { notice = userMessage(error) }
+    }
     func paste() { if let text = UIPasteboard.general.string { self.text(text) } }
     func toggleKeyboard() { cancelInput?(); resetModifiers?(); keyboardVisible.toggle() }
     func zoom(_ command: ZoomCommand) { zoomCommand?(command) }

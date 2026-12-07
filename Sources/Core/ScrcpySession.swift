@@ -161,6 +161,12 @@ public final class ScrcpySession {
         }
         streams.forEach { $0.close() }; link?.close()
     }
+    /// While the phone screen has the keyboard: attach a virtual hardware keyboard and turn off "show on-screen keyboard
+    /// with a physical keyboard" (restored by RemoteSettings, also on exit).
+    public func setPhoneKeyboard(_ on: Bool) {
+        sendPhone(on ? Control.uhidKeyboardCreate() : Control.uhidDestroy(id: 3))
+        lock.withValue { closing ? nil : settings }?.send(on ? "k1" : "k0")
+    }
     public var phoneReady: Bool { lock.withValue { phone != nil && !closing } }
     /// Best effort: a failure here drops phone input but leaves the DeX session running.
     public func sendPhone(_ bytes: Data) {

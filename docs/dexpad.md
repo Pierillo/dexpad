@@ -29,6 +29,15 @@ USB (`AppModel.swift`): an `NWPathMonitor` for `.wiredEthernet` fires when the p
 
 Teardown: a graceful disconnect lights the phone panel again. The settings shell (`RemoteSettings.swift`) records `screen_off_timeout` before the session and restores it from its `EXIT` trap, which also runs when the cable is pulled and adbd hangs up the shell, so the phone is never left with a 24-hour timeout. Rotation controls do nothing in DeX mode, so they can't rotate the phone's own panel.
 
+Phone screen mode (`RemoteCanvas.swift`, `ScrcpySession.startPhone`): the sidebar's phone button hands the mouse and keyboard to the phone's own screen (display 0) while DeX keeps running.
+
+- A second scrcpy server (`video=false audio=false control=true`) runs on display 0 over its **own** ADB TCP connection. Each ADB write waits for the phone's `OKAY`; on the shared connection those queue behind video frames and the cursor lagged by seconds.
+- The mouse is a UHID device (`UHID_CREATE` id 2, 3 buttons, 16-bit X/Y, wheel). Android draws a real cursor for it on display 0. Injected absolute mouse events (pointer id -1) on display 0 move nothing visible.
+- Movement comes from `GCMouse` deltas (×2) with the iPad pointer locked (`prefersPointerLocked`, patched onto the SwiftUI root hosting controller). Moves that pile up while a write waits are merged; a button change starts a new report.
+- On entry the phone cursor is pinned to the left edge (one huge negative report) and moved half way down. Its x is then estimated from the deltas; pushing ~160 counts past the left edge, or touching the iPad, returns to DeX. Android's mouse curve is flat at `pointer_speed 0`, so the estimate holds roughly.
+- Keys are injected on the phone server's display. iPadOS keeps Cmd-H, Cmd-Tab and Cmd-Space, and the Folio has no Esc, so Cmd-. / Cmd-[ / Cmd-Delete send Back and Cmd-Return Home. The sidebar's ? button lists the shortcuts.
+- A UHID keyboard (id 3) is attached while in phone mode and `show_ime_with_hard_keyboard` is set to 0 (restored by the settings shell, also on exit), so tapping a text field doesn't open the on-screen keyboard.
+
 ## Lessons learned
 
 - **iPadOS cannot speak ADB over a USB cable.** There is no API for an arbitrary USB device. The cable works because Android USB tethering makes the phone a USB network adapter, which iPadOS supports as wired Ethernet; ADB then runs over TCP on that link.
@@ -43,6 +52,8 @@ Teardown: a graceful disconnect lights the phone panel again. The settings shell
 - **The panel-off watchdog makes the phone unusable in hand** (screen goes black every 4 s). Use **Screen on** in the tray, or disconnect. Open item: back off automatically when the phone is used directly.
 - The microphone-forwarding APK URL returned 404; it is optional now.
 - **Core `Profile` defaults to mirroring**; the app opts new profiles into DeX. Defaulting DeX in core broke wireless pairing, which validates a bare `Profile()`.
+- **Universal Control starves `GCMouse`.** With the iPad's Cursor and Keyboard (Settings › General › AirPlay & Continuity) on, pushing the pointer at a screen edge, or holding it locked, delivers only short bursts of mouse movement. Turn it off for phone screen mode.
+- **Android's `hid` shell command silently does nothing on One UI**; scrcpy's UHID messages do work.
 - Testing: the iOS simulator can drive a real phone over network ADB using the host's adb key (`SCRCPY_TEST_ADBKEY`, debug builds only), which avoids a new auth prompt.
 
 ## Open items
