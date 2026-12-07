@@ -224,6 +224,7 @@ struct RootView: View {
                 VStack(alignment:.leading,spacing:7) { Text(L("视频编码","Video codec")).font(.system(size:12)).foregroundStyle(Theme.muted); Menu { Button("H.264") { model.profile.codec="h264" }; Button("H.265") { model.profile.codec="h265" } } label: { HStack { Text(model.profile.codec == "h264" ? "H.264" : "H.265"); Spacer(); Image(systemName:"chevron.down") }.padding(12).background(Theme.field).clipShape(RoundedRectangle(cornerRadius:12)) }.accessibilityIdentifier("codec") }.frame(maxWidth:.infinity)
             }
             Toggle(L("DeX 桌面（新虚拟屏幕）","DeX desktop (new virtual display, phone screen off)"),isOn:model.option(\.desktop)).disabled(model.active).accessibilityIdentifier("opt.desktop")
+            Toggle(L("仅键盘和鼠标（无画面）","Keyboard and mouse only (no video; drive the phone's own screen)"),isOn:model.option(\.inputOnly)).disabled(model.active || model.profile.viewOnly).accessibilityIdentifier("opt.inputOnly")
             Toggle(L("展示虚拟按键","Show navigation keys"),isOn:model.option(\.showNavigation))
             Toggle(L("仅观看","View only"),isOn:model.option(\.viewOnly))
             Divider().overlay(Theme.muted.opacity(0.15))

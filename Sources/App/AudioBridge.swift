@@ -43,6 +43,27 @@ final class AudioBridge {
             } catch { onFailure?(error.localizedDescription, microphone); teardown() }
         }
     }
+    private var silence: AVAudioPlayer?
+    /// iOS suspends a background app unless it plays audio; looped silence, mixed with other apps, keeps the phone
+    /// connection up while the iPad is in another app. Main thread only.
+    /// Returns an error message if it could not start.
+    @discardableResult func playSilence(_ on: Bool) -> String? {
+        // ponytail: main thread, not `queue`; keyboard-and-mouse-only never configures playback or the microphone, so nothing races it.
+        guard on else { silence?.stop(); silence = nil; return nil }
+        guard silence == nil else { return nil }
+        // One second of 8 kHz 16-bit mono zeros as a WAV.
+        var wav = Data("RIFF".utf8); let samples = 16000
+        func le<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.littleEndian) { wav.append(contentsOf: $0) } }
+        le(UInt32(36 + samples)); wav.append(contentsOf: Data("WAVEfmt ".utf8)); le(UInt32(16)); le(UInt16(1)); le(UInt16(1))
+        le(UInt32(8000)); le(UInt32(16000)); le(UInt16(2)); le(UInt16(16)); wav.append(contentsOf: Data("data".utf8)); le(UInt32(samples))
+        wav.append(Data(count: samples))
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers); try AVAudioSession.sharedInstance().setActive(true)
+            let player = try AVAudioPlayer(data: wav); player.numberOfLoops = -1
+            guard player.play() else { return "Background keep-alive did not start" }
+            silence = player; return nil
+        } catch { return error.localizedDescription }
+    }
     func setKeepAlive(_ value: Bool) {
         queue.async { [self] in
             guard value != keepAlive else { return }

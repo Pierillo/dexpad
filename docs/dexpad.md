@@ -31,6 +31,8 @@ Teardown: a graceful disconnect lights the phone panel again. The settings shell
 
 Phone screen mode (`RemoteCanvas.swift`, `ScrcpySession.startPhone`): the sidebar's phone button hands the mouse and keyboard to the phone's own screen (display 0) while DeX keeps running.
 
+Keyboard-and-mouse-only (`Profile.inputOnly`): `ScrcpySession.run` skips the video server and starts only the phone-input server; the session is ready once it is up, and fails if it drops. The canvas enters phone mode when its window becomes key or its scene activates, and leaves on resign-key or scene inactive. Works in a Stage Manager window as well as full screen. In the background `AudioBridge.playSilence` keeps the app running.
+
 - A second scrcpy server (`video=false audio=false control=true`) runs on display 0 over its **own** ADB TCP connection. Each ADB write waits for the phone's `OKAY`; on the shared connection those queue behind video frames and the cursor lagged by seconds.
 - The mouse is a UHID device (`UHID_CREATE` id 2, 3 buttons, 16-bit X/Y, wheel). Android draws a real cursor for it on display 0. Injected absolute mouse events (pointer id -1) on display 0 move nothing visible.
 - Movement comes from `GCMouse` deltas (×2) with the iPad pointer locked (`prefersPointerLocked`, patched onto the SwiftUI root hosting controller). Moves that pile up while a write waits are merged; a button change starts a new report.

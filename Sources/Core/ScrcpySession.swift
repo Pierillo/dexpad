@@ -33,10 +33,13 @@ public final class ScrcpySession {
     private var connection: AdbConnection?, control: AdbStream?, settings: RemoteSettings?
     private var videoShell: AdbStream?, audioShell: AdbStream?, audioStream: AdbStream?, microphoneShell: AdbStream?, microphoneStream: AdbStream?
     private var closing = false, panelOff = false, connected = false, rendered = false, microphoneUploaded = false
-    private var audioEpoch = 0, microphoneEpoch = 0, controlPending = 0, micPending = 0, phonePending = 0
+    private var audioEpoch = 0, microphoneEpoch = 0, controlPending = 0, micPending = 0
     // Second, control-only server on the phone's own display (0): mouse and keys cross over to it from DeX.
     private var phone: AdbStream?, phoneShell: AdbStream?, phoneLink: AdbConnection?
-    private var phoneReports: [(buttons: UInt8, dx: Int, dy: Int, wheel: Int)] = [], phoneDraining = false
+    private enum PhoneItem { case raw(Data), mouse(buttons: UInt8, dx: Int, dy: Int, wheel: Int) }
+    private var phoneItems: [PhoneItem] = [], phoneDraining = false
+    /// Called when the phone-screen channel goes away mid-session (its server died or a write failed).
+    public var onPhoneClosed: (() -> Void)?
     private let phoneQueue = DispatchQueue(label: "scrcpy.phone")
     private var audioQueue = DispatchQueue(label: "scrcpy.audio.settings"), micQueue = DispatchQueue(label: "scrcpy.mic.settings")
     private let controlQueue = DispatchQueue(label: "scrcpy.control"), pcmQueue = DispatchQueue(label: "scrcpy.mic.pcm")
@@ -49,7 +52,9 @@ public final class ScrcpySession {
         self.clientName=clientName
         try profile.validate(); var safe = profile; safe.forwardMic = profile.forwardMic && !profile.viewOnly
         // `wm user-rotation` would rotate the phone's own panel, not the DeX display.
-        if profile.desktop { safe.syncRotation = false }
+        if profile.desktop || profile.inputOnly { safe.syncRotation = false }
+        // Keyboard-and-mouse-only sessions run no video or audio server, just the phone-screen input server.
+        if profile.inputOnly { safe.forwardAudio = false; safe.forwardMic = false }
         self.profile = safe; self.identity = identity; self.serverURL = serverURL; self.microphoneURL = microphoneURL
     }
     private var active: Bool { lock.withValue { !closing } }
@@ -90,6 +95,10 @@ public final class ScrcpySession {
         // scrcpy cleanup unlinks its own JAR. Keep audio's copy available for later toggles.
         try push(adb, path: videoPath, data: server)
         guard active else { return }
+        if profile.inputOnly {
+            guard !profile.viewOnly else { throw ScrcpyError.message("Keyboard and mouse only needs control; turn off View only") }
+            startPhone(); return  // ready once the phone-input server answers
+        }
         // The high bit is reserved by scrcpy's scid parser.
         let scid = String(format: "%08x", UInt32.random(in: 1...0x7fffffff))
         let command = "CLASSPATH=\(videoPath) app_process / com.genymobile.scrcpy.Server 5.0.1 scid=\(scid) tunnel_forward=true audio=false video=true cleanup=true clipboard_autosync=false power_on=true max_size=\(profile.maxSize) video_bit_rate=\(profile.bitrate * 1000000) max_fps=\(profile.fps) video_codec=\(profile.codec) control=\(!profile.viewOnly) stay_awake=false" + (profile.desktop ? " max_size=0 new_display=\(profile.desktopSize) flex_display=true keep_active=true screen_off_timeout=86400000" : "")
@@ -130,7 +139,7 @@ public final class ScrcpySession {
     private func startPhone() {
         Thread.detachNewThread { [weak self] in
             guard let self else { return }
-            var shell: AdbStream?, stream: AdbStream?
+            var shell: AdbStream?, stream: AdbStream?, started = false
             do {
                 // Its own TCP connection: each write waits for the phone's acknowledgement, and on the shared
                 // connection those queue behind video frames, which made the cursor lag.
@@ -147,9 +156,13 @@ public final class ScrcpySession {
                 try stream!.write(Control.uhidMouseCreate())
                 let kept = self.lock.withValue { () -> Bool in guard !self.closing else { return false }; self.phone = stream; self.phoneShell = shell; return true }
                 guard kept else { shell?.close(); stream?.close(); return }
+                started = true
+                if profile.inputOnly { self.lock.withValue { self.connected = true; self.rendered = true }; self.onReady?("Keyboard and mouse") }
                 while self.active { _ = try stream!.readChunk() }
             } catch {
-                if self.active { self.onWarning?("Phone input unavailable: \(error.localizedDescription)") }
+                // A keyboard-and-mouse-only session is nothing without this channel, so its startup errors end it.
+                if self.active && !started && self.lock.withValue({ self.profile.inputOnly }) { self.fail(error) }
+                else if self.active { self.onWarning?("Phone input unavailable: \(error.localizedDescription)") }
             }
             shell?.close(); stream?.close()
             self.dropPhone()
@@ -160,6 +173,10 @@ public final class ScrcpySession {
             defer { phone = nil; phoneShell = nil; phoneLink = nil }; return ([phone, phoneShell].compactMap { $0 }, phoneLink)
         }
         streams.forEach { $0.close() }; link?.close()
+        guard !streams.isEmpty, active else { return }
+        onPhoneClosed?()
+        // Without its input server a keyboard-and-mouse-only session has nothing left to do.
+        if lock.withValue({ profile.inputOnly }) { fail(ScrcpyError.message("Phone input stopped")) }
     }
     /// While the phone screen has the keyboard: attach a virtual hardware keyboard and turn off "show on-screen keyboard
     /// with a physical keyboard" (restored by RemoteSettings, also on exit).
@@ -168,33 +185,35 @@ public final class ScrcpySession {
         lock.withValue { closing ? nil : settings }?.send(on ? "k1" : "k0")
     }
     public var phoneReady: Bool { lock.withValue { phone != nil && !closing } }
-    /// Best effort: a failure here drops phone input but leaves the DeX session running.
-    public func sendPhone(_ bytes: Data) {
-        guard let stream = lock.withValue({ () -> AdbStream? in guard !closing, phonePending < 256, let phone else { return nil }; phonePending += 1; return phone }) else { return }
-        phoneQueue.async { [weak self] in
-            defer { self?.lock.withValue { self?.phonePending -= 1 } }
-            do { try stream.write(bytes) } catch { self?.dropPhone() }
-        }
-    }
-    /// Mouse reports for the phone. Each ADB write waits for the previous one's acknowledgement, so moves that
-    /// pile up meanwhile merge into one report; a button change starts a new report so clicks are never merged away.
-    public func phoneMouse(buttons: UInt8, dx: Int, dy: Int, wheel: Int = 0) {
+    /// Key and control messages for the phone screen, in order with the mouse reports.
+    public func sendPhone(_ bytes: Data) { enqueuePhone(.raw(bytes)) }
+    /// Each ADB write waits for the phone's acknowledgement, so mouse moves that pile up meanwhile merge into the last
+    /// queued report; a button change or any other message in between starts a new one, keeping clicks and keys in order.
+    public func phoneMouse(buttons: UInt8, dx: Int, dy: Int, wheel: Int = 0) { enqueuePhone(.mouse(buttons: buttons, dx: dx, dy: dy, wheel: wheel)) }
+    private func enqueuePhone(_ item: PhoneItem) {
         let start = lock.withValue { () -> Bool in
             guard !closing, phone != nil else { return false }
-            if let last = phoneReports.last, last.buttons == buttons {
-                phoneReports[phoneReports.count - 1] = (buttons, last.dx + dx, last.dy + dy, last.wheel + wheel)
-            } else { phoneReports.append((buttons, dx, dy, wheel)) }
+            if case let .mouse(b, dx, dy, w) = item, case let .mouse(lb, ldx, ldy, lw)? = phoneItems.last, lb == b {
+                phoneItems[phoneItems.count - 1] = .mouse(buttons: b, dx: ldx + dx, dy: ldy + dy, wheel: lw + w)
+            } else {
+                guard phoneItems.count < 512 else { return false }  // ponytail: drops when the link stalls; the 15 s write timeout then drops the channel
+                phoneItems.append(item)
+            }
             guard !phoneDraining else { return false }; phoneDraining = true; return true
         }
-        guard start else { return }
-        phoneQueue.async { [weak self] in
-            while let self, let stream = self.lock.withValue({ self.phone }),
-                  let r = self.lock.withValue({ () -> (buttons: UInt8, dx: Int, dy: Int, wheel: Int)? in
-                      if self.phoneReports.isEmpty { self.phoneDraining = false; return nil }; return self.phoneReports.removeFirst() }) {
-                do { try stream.write(Control.uhidMouse(buttons: r.buttons, dx: r.dx, dy: r.dy, wheel: r.wheel)) } catch { self.dropPhone() }
+        if start { phoneQueue.async { [weak self] in self?.drainPhone() } }
+    }
+    private func drainPhone() {
+        while let (stream, item) = lock.withValue({ () -> (AdbStream, PhoneItem)? in
+            guard let phone, !phoneItems.isEmpty else { phoneDraining = false; phoneItems.removeAll(); return nil }
+            return (phone, phoneItems.removeFirst())
+        }) {
+            let bytes: Data
+            switch item {
+            case .raw(let data): bytes = data
+            case let .mouse(b, dx, dy, w): bytes = Control.uhidMouse(buttons: b, dx: dx, dy: dy, wheel: w)
             }
-            // Only reached early when the phone channel is gone; then nothing will drain the rest.
-            self?.lock.withValue { if self?.phone == nil { self?.phoneDraining = false; self?.phoneReports.removeAll() } }
+            do { try stream.write(bytes) } catch { dropPhone() }
         }
     }
     private func openSocket(_ adb: AdbConnection, name: String) throws -> AdbStream {
@@ -251,17 +270,17 @@ public final class ScrcpySession {
     public func pressPowerKey() { lock.withValue { panelOff = false }; send(Control.powerKey()) }
     public func expandSettings() { send(Data([6])) }
     public func orientation(landscape: Bool) {
-        let remote = lock.withValue { () -> RemoteSettings? in lastLandscape = landscape; return !closing && profile.syncRotation && !profile.viewOnly && !profile.desktop ? settings : nil }
+        let remote = lock.withValue { () -> RemoteSettings? in lastLandscape = landscape; return !closing && profile.syncRotation && !profile.viewOnly && !profile.desktop && !profile.inputOnly ? settings : nil }
         remote?.send(landscape ? "1" : "0")
     }
     public func setSyncRotation(_ value: Bool) {
-        let tuple = lock.withValue { () -> (RemoteSettings?, Bool) in profile.syncRotation = value; return (!closing && !profile.viewOnly && !profile.desktop ? settings : nil, lastLandscape) }
+        let tuple = lock.withValue { () -> (RemoteSettings?, Bool) in profile.syncRotation = value; return (!closing && !profile.viewOnly && !profile.desktop && !profile.inputOnly ? settings : nil, lastLandscape) }
         tuple.0?.send(value ? (tuple.1 ? "1" : "0") : "r")
     }
-    public func rotate(right: Bool) { lock.withValue { !closing && !profile.viewOnly && !profile.desktop ? settings : nil }?.send(right ? "R" : "L") }
+    public func rotate(right: Bool) { lock.withValue { !closing && !profile.viewOnly && !profile.desktop && !profile.inputOnly ? settings : nil }?.send(right ? "R" : "L") }
     public func setAwake(_ value: Bool) { let remote = lock.withValue { () -> RemoteSettings? in profile.stayAwake = value; return !closing ? settings : nil }; remote?.send(value ? "w1" : "w0") }
     public func setAudio(_ value: Bool) {
-        let epoch = lock.withValue { () -> Int in profile.forwardAudio = value; audioEpoch += 1; return audioEpoch }
+        let epoch = lock.withValue { () -> Int in profile.forwardAudio = value && !profile.inputOnly; audioEpoch += 1; return audioEpoch }
         audioQueue.async { [weak self] in self?.updateAudio(epoch: epoch) }
     }
     private func updateAudio(epoch: Int) {
@@ -307,7 +326,7 @@ public final class ScrcpySession {
     }
     private func audioCurrent(_ epoch: Int) -> Bool { lock.withValue { !closing && profile.forwardAudio && audioEpoch == epoch } }
     public func setMicrophone(_ value: Bool) {
-        let epoch = lock.withValue { () -> Int in profile.forwardMic = value && !profile.viewOnly; microphoneEpoch += 1; return microphoneEpoch }
+        let epoch = lock.withValue { () -> Int in profile.forwardMic = value && !profile.viewOnly && !profile.inputOnly; microphoneEpoch += 1; return microphoneEpoch }
         micQueue.async { [weak self] in self?.updateMicrophone(epoch: epoch) }
     }
     private func updateMicrophone(epoch: Int) {
@@ -347,10 +366,24 @@ public final class ScrcpySession {
     public func disconnect(graceful: Bool = true) {
         let owned: (AdbConnection?, RemoteSettings?, [AdbStream], Bool)? = lock.withValue {
             guard !closing else { return nil }; closing = true; audioEpoch += 1; microphoneEpoch += 1
-            return (connection, settings, [audioShell, audioStream, microphoneShell, microphoneStream, phone, phoneShell].compactMap { $0 }, panelOff)
+            return (connection, settings, [audioShell, audioStream, microphoneShell, microphoneStream].compactMap { $0 }, panelOff)
         }
         guard let owned else { return }
-        owned.2.forEach { $0.close() }; lock.withValue { phoneLink }?.close()
+        owned.2.forEach { $0.close() }
+        // Queued key-ups (released as the session ends) go out first; then the phone channel closes.
+        let phoneLink = lock.withValue { self.phoneLink }
+        let phoneClose = { [self] in
+            let (streams, link) = lock.withValue { () -> ([AdbStream], AdbConnection?) in
+                defer { phone = nil; phoneShell = nil; self.phoneLink = nil }; return ([phone, phoneShell].compactMap { $0 }, self.phoneLink)
+            }
+            if graceful { try? streams.first?.flush(timeout: 0.5) }
+            streams.forEach { $0.close() }; link?.close()
+        }
+        if graceful {
+            phoneQueue.async(execute: phoneClose)
+            // A write stuck waiting for the phone's acknowledgement holds the queue; don't leave the phone server running behind it.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { phoneLink?.close() }
+        } else { phoneClose() }
         if !graceful { owned.1?.cancel(); owned.0?.close(); return }
         DispatchQueue.global().async { [self] in
             owned.1?.finish()

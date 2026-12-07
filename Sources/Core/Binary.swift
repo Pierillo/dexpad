@@ -38,6 +38,8 @@ public struct Profile: Codable, Identifiable, Equatable {
     public var stayAwake = true
     /// Run Samsung DeX (or Android desktop) on a new virtual display sized to this screen, instead of mirroring the phone.
     public var desktop = false
+    /// Keyboard and mouse only: no video; the iPad's mouse and keyboard drive the phone's own screen while DexPad is active.
+    public var inputOnly = false
     /// "WxH/dpi" for the virtual display; set from the local screen at connect time.
     public var desktopSize = ""
     public init() {}
@@ -59,6 +61,7 @@ public struct Profile: Codable, Identifiable, Equatable {
         forwardMic = try values.decodeIfPresent(Bool.self, forKey: .forwardMic) ?? forwardMic
         stayAwake = try values.decodeIfPresent(Bool.self, forKey: .stayAwake) ?? stayAwake
         desktop = try values.decodeIfPresent(Bool.self, forKey: .desktop) ?? desktop
+        inputOnly = try values.decodeIfPresent(Bool.self, forKey: .inputOnly) ?? inputOnly
         desktopSize = try values.decodeIfPresent(String.self, forKey: .desktopSize) ?? desktopSize
     }
     public func validate() throws {

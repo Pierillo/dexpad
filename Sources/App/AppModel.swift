@@ -71,7 +71,7 @@ private final class ProfileStore {
     private let usbMonitor = NWPathMonitor(requiredInterfaceType: .wiredEthernet)
     private var usbScanning = false
     var cancelInput: (() -> Void)?
-    var togglePhoneInput: (() -> Void)?
+    var togglePhoneInput: (() -> Void)?, autoEnterPhone: (() -> Void)?
     var resetModifiers: (() -> Void)?
     var zoomCommand: ((ZoomCommand) -> Void)?
     override init() {
@@ -179,6 +179,7 @@ private final class ProfileStore {
         profile[keyPath: keyPath] = value
         guard active else { return }
         switch keyPath {
+        case \.forwardAudio where profile.inputOnly, \.forwardMic where profile.inputOnly: break  // no audio in keyboard-and-mouse-only
         case \.forwardAudio: audio?.configure(playback: profile.forwardAudio, microphone: profile.forwardMic && !profile.viewOnly); session?.setAudio(value)
         case \.forwardMic: audio?.configure(playback: profile.forwardAudio, microphone: profile.forwardMic && !profile.viewOnly); session?.setMicrophone(value)
         case \.syncRotation: session?.setSyncRotation(value)
@@ -192,7 +193,7 @@ private final class ProfileStore {
         guard !active else { return }
         do {
             let value = try draft()
-            if value.forwardMic && !value.viewOnly {
+            if value.forwardMic && !value.viewOnly && !value.inputOnly {
                 let token = generation
                 AVAudioSession.sharedInstance().requestRecordPermission { [weak self] allowed in Task { @MainActor in
                     guard let self, !self.active, self.generation == token else { return }
@@ -231,7 +232,16 @@ private final class ProfileStore {
             renderer.onError = { [weak self] error in Task { @MainActor in guard let self, self.generation == token else { return }; self.disconnect(message: error) } }
             core.onVideo = { renderer.consume($0) }; core.onAudio = { audio.consume($0, configuration: $1) }
             core.onSize = { [weak self] w,h in Task { @MainActor in guard let self, self.generation == token else { return }; self.cancelInput?(); self.videoWidth = w; self.videoHeight = h } }
-            core.onReady = { [weak self] name in Task { @MainActor in guard let self, self.generation == token else { return }; self.deviceName = name } }
+            core.onReady = { [weak self] name in Task { @MainActor in
+                guard let self, self.generation == token else { return }; self.deviceName = name
+                // No video comes in keyboard-and-mouse-only mode, so the session is ready once its input server is up.
+                if value.inputOnly {
+                    self.ready = true; self.status = L("已连接","Connected"); self.cancelInput?(); self.autoEnterPhone?()
+                    // Started now, in the foreground: iOS may refuse to start audio once the app is already in the background.
+                    if let error = self.audio?.playSilence(true) { self.notice = error }
+                }
+            } }
+            core.onPhoneClosed = { [weak self] in Task { @MainActor in guard let self, self.generation == token, self.phoneMode else { return }; self.cancelInput?() } }
             core.onStatus = { [weak self] text in Task { @MainActor in guard let self, self.generation == token, !self.ready else { return }; switch text {
                 case "Connecting to ADB · allow debugging on Android": self.status = L("正在连接 ADB · 请在 Android 允许调试","Connecting to ADB · allow debugging on Android")
                 case "Preparing remote services": self.status = L("正在准备远端服务","Preparing remote services")
@@ -249,7 +259,7 @@ private final class ProfileStore {
                 guard let self, self.generation == token else { return }; self.notice = message
                 self.applyOption(mic ? \.forwardMic : \.forwardAudio, value: false)
             } }
-            audio.configure(playback: value.forwardAudio, microphone: value.forwardMic && !value.viewOnly)
+            audio.configure(playback: value.forwardAudio && !value.inputOnly, microphone: value.forwardMic && !value.viewOnly && !value.inputOnly)
             core.orientation(landscape: landscape); core.start()
             DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in guard let self, self.generation == token, !self.ready else { return }; self.disconnect(message: L("等待远端画面超时", "Timed out waiting for decoded video")) }
         } catch { notice = userMessage(error) }
@@ -258,7 +268,7 @@ private final class ProfileStore {
         cancelInput?(); resetModifiers?(); phoneMode = false; let old = session; session = nil; generation = UUID(); active = false; ready = false; remoteScreenOff = false; keyboardVisible = false
         if pipActive || pipStarting { pipController?.stopPictureInPicture() }
         pipActive = false; pipStarting = false; pipController = nil
-        audio?.stop(); audio = nil; renderer.stop(); old?.disconnect(); UIApplication.shared.isIdleTimerDisabled = false
+        _ = audio?.playSilence(false); audio?.stop(); audio = nil; renderer.stop(); old?.disconnect(); UIApplication.shared.isIdleTimerDisabled = false
         if let message { notice = message }
     }
     func orientation(_ landscape: Bool) { guard self.landscape != landscape else { return }; cancelInput?(); resetModifiers?(); self.landscape = landscape; session?.orientation(landscape: landscape) }
@@ -266,16 +276,20 @@ private final class ProfileStore {
     /// Set by the canvas while the mouse and keyboard drive the phone's own screen; keys follow it there.
     @Published var phoneMode = false
     var phoneAvailable: Bool { session?.phoneReady == true }
-    func key(_ code: UInt32, meta: UInt32 = 0) { if phoneMode { session?.sendPhone(Control.chord(code, meta: meta)) } else if !profile.viewOnly { session?.key(code, meta: meta) } }
+    func key(_ code: UInt32, meta: UInt32 = 0) { if phoneMode || profile.inputOnly { session?.sendPhone(Control.chord(code, meta: meta)) } else if !profile.viewOnly { session?.key(code, meta: meta) } }
     func keyEvent(_ action: UInt8, code: UInt32, meta: UInt32, repeat count: UInt32 = 0) {
         let bytes = Control.key(action: action, code: code, meta: meta, repeat: count)
-        if phoneMode { session?.sendPhone(bytes) } else if !profile.viewOnly { session?.send(bytes) }
+        if phoneMode || profile.inputOnly { session?.sendPhone(bytes) } else if !profile.viewOnly { session?.send(bytes) }
     }
     func phoneReport(_ bytes: Data) { session?.sendPhone(bytes) }
     func phoneMouse(buttons: UInt8, dx: Int, dy: Int, wheel: Int = 0) { session?.phoneMouse(buttons: buttons, dx: dx, dy: dy, wheel: wheel) }
     /// The phone's panel has to be lit to use it; this also stops the watchdog from turning it off again.
     func setPhoneKeyboard(_ on: Bool) { session?.setPhoneKeyboard(on) }
-    func phoneScreenOn() { remoteScreenOff = false; session?.setDisplayPower(true) }
+    func phoneScreenOn() {
+        remoteScreenOff = false
+        // Keyboard-and-mouse-only has no main control channel; WAKEUP through the phone channel lights the panel.
+        if profile.inputOnly { session?.sendPhone(Control.chord(224)) } else { session?.setDisplayPower(true) }
+    }
     func mouse(_ action: UInt8, x: Int, y: Int, actionButton: UInt32, buttons: UInt32) { session?.send(Control.touch(action: action, pointer: Control.mousePointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: action == 1 ? 0 : 1, actionButton: actionButton, buttons: buttons)) }
     func scroll(x: Int, y: Int, h: Double, v: Double) { session?.send(Control.scroll(x: x, y: y, width: videoWidth, height: videoHeight, h: h, v: v)) }
     func resizeDisplay(width: Int, height: Int) { session?.resizeDisplay(width: width, height: height) }
@@ -295,7 +309,7 @@ private final class ProfileStore {
     }
     func navigate(_ edge: Int) { switch edge { case 0,1: key(4); case 2: key(3); default: expandSettings() } }
     func text(_ text: String) {
-        do { if phoneMode { session?.sendPhone(try Control.paste(text)) } else { try session?.paste(text) } } catch { notice = userMessage(error) }
+        do { if phoneMode || profile.inputOnly { session?.sendPhone(try Control.paste(text)) } else { try session?.paste(text) } } catch { notice = userMessage(error) }
     }
     func paste() { if let text = UIPasteboard.general.string { self.text(text) } }
     func toggleKeyboard() { cancelInput?(); resetModifiers?(); keyboardVisible.toggle() }
@@ -319,6 +333,8 @@ private final class ProfileStore {
         audio?.setKeepAlive(false)
     }
     func handleBackground() {
+        // Keyboard-and-mouse-only stays connected in the background, so switching back is instant.
+        if active && profile.inputOnly { return }
         guard active, !pipActive, !pipStarting else { return }
         backgroundDisconnect()
     }

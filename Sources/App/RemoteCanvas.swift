@@ -114,6 +114,7 @@ struct RemoteCanvas: UIViewRepresentable {
         let view = CanvasView(model: model)
         model.cancelInput = { [weak view] in view?.cancelAll() }
         model.togglePhoneInput = { [weak view] in view?.togglePhone() }
+        model.autoEnterPhone = { [weak view] in view?.autoEnter() }
         model.zoomCommand = { [weak view] in view?.applyZoom($0) }
         return view
     }
@@ -144,6 +145,9 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     private var lastHover = CGPoint.zero, push: CGFloat = 0, phoneX: CGFloat = 0
     private var phoneButtons: UInt8 = 0, pending = CGPoint.zero, wheelRest: Float = 0, wasLocked = false
     private static var lockPointer = false, patched: Set<ObjectIdentifier> = []
+    private weak var lockedRoot: UIViewController?
+    private var autoEnterWork: DispatchWorkItem?, savedMinimumSize: CGSize?
+    private weak var sizedScene: UIWindowScene?
     private var observers: [NSObjectProtocol] = []
     private var phoneMode: Bool { model?.phoneMode == true }
     override var inputView: UIView? { emptyKeyboard }
@@ -190,7 +194,38 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
             if self.phoneMode && self.wasLocked && !locked { self.leavePhone() }
             self.wasLocked = locked
         })
+        // Keyboard-and-mouse-only: the phone has the mouse and keyboard whenever DexPad is the focused app or window.
+        for name in [UIWindow.didBecomeKeyNotification, UIScene.didActivateNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self, let window = self.window, note.object as AnyObject === window || note.object as AnyObject === window.windowScene else { return }
+                self.autoEnter()
+            })
+        }
+        observers.append(center.addObserver(forName: UIWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] note in
+            if let self, note.object as? UIWindow === self.window, self.phoneMode { self.leavePhone() }
+        })
         GCMouse.current.map(attach)
+    }
+    private var inputOnly: Bool { model?.profile.inputOnly == true }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // Keyboard-and-mouse-only shows nothing but a status panel, so let Stage Manager shrink its window to the system minimum.
+        guard inputOnly, let scene = window?.windowScene, let restrictions = scene.sizeRestrictions else { return }
+        sizedScene = scene
+        if savedMinimumSize == nil { savedMinimumSize = restrictions.minimumSize }
+        restrictions.minimumSize = CGSize(width: 100, height: 100)
+    }
+    /// Also called when the session becomes ready.
+    func autoEnter() {
+        // ponytail: after the scene-phase change, which cancels input on .inactive; 0.2 s is a guess at "after".
+        autoEnterWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            // Not behind a sheet, popover or full-screen cover (settings, text entry, help).
+            guard let self, self.inputOnly, !self.phoneMode, let window = self.window, window.isKeyWindow,
+                  window.windowScene?.activationState == .foregroundActive, window.rootViewController?.presentedViewController == nil else { return }
+            self.enterPhone()
+        }
+        autoEnterWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
     private func attach(_ mouse: GCMouse) {
         guard let input = mouse.mouseInput else { return }
@@ -213,7 +248,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
         guard model?.phoneAvailable == true else { leavePhone(); return }
         phoneX = min(Self.phoneSize.width, max(0, phoneX + dx))
         push = phoneX == 0 && dx < 0 ? push - dx : dx > 0 ? 0 : push
-        if push > Self.exitPush { leavePhone(); return }
+        if push > Self.exitPush && !inputOnly { leavePhone(); return }
         pending.x += dx; pending.y += dy
         let ix = Int(pending.x.rounded(.towardZero)), iy = Int(pending.y.rounded(.towardZero))
         guard ix != 0 || iy != 0 else { return }
@@ -222,13 +257,13 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     }
     func togglePhone() { if phoneMode { leavePhone() } else { enterPhone() } }
     private func enterPhone() {
-        guard desktop, model?.ready == true, model?.phoneAvailable == true else { return }
+        guard desktop || inputOnly, model?.profile.viewOnly == false, model?.ready == true, model?.phoneAvailable == true else { return }
         cancelAll()
         // HOVER_EXIT so DeX stops drawing its cursor while the phone has the mouse; the next hover brings it back.
-        if let p = remote(lastHover) { model?.mouse(10, x: p.x, y: p.y, actionButton: 0, buttons: 0) }
+        if desktop, let p = remote(lastHover) { model?.mouse(10, x: p.x, y: p.y, actionButton: 0, buttons: 0) }
         model?.phoneMode = true; model?.phoneScreenOn(); model?.setPhoneKeyboard(true)
         becomeFirstResponder()  // keys only reach pressesBegan while the canvas is first responder
-        push = 0; phoneX = 0; pending = .zero; phoneButtons = 0; wheelRest = 0
+        push = 0; phoneX = 0; pending = .zero; phoneButtons = 0; wheelRest = 0; wasLocked = false
         // Start the phone cursor at its left edge, half way down. Separate reports: merged, the offset would clamp away.
         model?.phoneReport(Control.uhidMouse(buttons: 0, dx: -32767, dy: -32767))
         model?.phoneReport(Control.uhidMouse(buttons: 0, dx: 0, dy: Int(Self.phoneSize.height / 2)))
@@ -237,23 +272,26 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     private func leavePhone() {
         releaseKeys()  // still routed to the phone
         if phoneButtons != 0 { phoneButtons = 0; model?.phoneMouse(buttons: 0, dx: 0, dy: 0) }
-        model?.setPhoneKeyboard(false); model?.phoneMode = false; push = 0
+        model?.setPhoneKeyboard(false); model?.phoneMode = false; push = 0; wasLocked = false
         setPointerLock(false)
     }
     /// SwiftUI has no pointer-lock modifier, so give the root hosting controller's own class a prefersPointerLocked, once.
     private func setPointerLock(_ on: Bool) {
+        if !on { Self.lockPointer = false }
+        // Unlocking also runs from teardown, when the canvas has already left its window.
+        guard let root = on ? window?.rootViewController : lockedRoot ?? window?.rootViewController else { return }
         Self.lockPointer = on
-        guard let root = window?.rootViewController else { return }
+        lockedRoot = on ? root : nil
         let cls: AnyClass = type(of: root), selector = #selector(getter: UIViewController.prefersPointerLocked)
         if Self.patched.insert(ObjectIdentifier(cls)).inserted, let method = class_getInstanceMethod(UIViewController.self, selector) {
             let block: @convention(block) (AnyObject) -> Bool = { _ in CanvasView.lockPointer }
-            class_addMethod(cls, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method))
+            class_replaceMethod(cls, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method))
         }
         root.setNeedsUpdateOfPrefersPointerLocked()
     }
     private var desktop: Bool { model?.profile.desktop == true }
     // DeX draws its own cursor.
-    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? { desktop && displayedRect.contains(region.rect.origin) ? .hidden() : nil }
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? { desktop && !inputOnly && displayedRect.contains(region.rect.origin) ? .hidden() : nil }
     private func remote(_ p: CGPoint) -> (x: Int, y: Int)? {
         let frame = displayedRect; guard frame.width > 0 && frame.height > 0 else { return nil }
         return (min(width - 1, max(0, Int((p.x - frame.minX) * CGFloat(width) / frame.width))), min(height - 1, max(0, Int((p.y - frame.minY) * CGFloat(height) / frame.height))))
@@ -315,6 +353,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
 
     func teardown() {
         cancelAll(); observers.forEach(NotificationCenter.default.removeObserver)
+        if let size = savedMinimumSize { sizedScene?.sizeRestrictions?.minimumSize = size }  // window is gone by teardown
         display.setOverviewVisible(false)
     }
 
@@ -378,7 +417,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
         if percent != model?.zoomPercent { model?.zoomPercent = percent }
     }
     private func updateZoomSlider() {
-        guard width > 0, height > 0 else { zoomSlider.isHidden = true; fitButton.isHidden = true; return }
+        guard width > 0, height > 0, !inputOnly else { zoomSlider.isHidden = true; fitButton.isHidden = true; return }
         let content = displayedRect
         let left = content.minX, right = bounds.width - content.maxX, top = content.minY, bottom = bounds.height - content.maxY
         let vertical = max(left, right) >= 60
@@ -432,6 +471,10 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         becomeFirstResponder()
+        if inputOnly {  // nothing to touch here; a click hands the mouse back to the phone
+            if !phoneMode && touches.contains(where: { $0.type == .indirectPointer }) { enterPhone() }
+            return
+        }
         let touches = mouse(touches, event); guard !touches.isEmpty else { return }
         if phoneMode { leavePhone() }  // touching the iPad brings input back to DeX
         let content = displayedRect
@@ -491,6 +534,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
     // iPadOS swallows key-ups when it takes focus (Cmd-Tab, Spotlight, sheets), so drop held keys then.
     override func resignFirstResponder() -> Bool { cancelAll(); return super.resignFirstResponder() }
     func cancelAll() {
+        autoEnterWork?.cancel()
         if phoneMode { leavePhone() }
         releaseMouse(); releaseKeys()
         let active = fingers.values; fingers.removeAll()
@@ -521,7 +565,7 @@ final class CanvasView: UIView, UIKeyInput, UIPointerInteractionDelegate {
             if phoneMode, let action = hid == 41 ? 4 : meta & 0x30000 == 0 ? nil : [55: 4, 47: 4, 42: 4, 40: 3][hid] {
                 model?.key(UInt32(action)); handled = true; continue
             }
-            if desktop {
+            if desktop || phoneMode {
                 // Real down/up so DeX sees held modifiers (Alt+Tab, Ctrl+drag) and a bare Cmd opens the app drawer.
                 model?.keyEvent(0, code: code, meta: meta); heldKeys[hid] = (code, meta)
                 if !(224...231).contains(hid) && hid != 57 { startRepeat(hid) }

@@ -16,6 +16,7 @@ DexPad is a fork of [scrcpy-ios](https://github.com/moteng-network/scrcpy-ios), 
 - Trackpad or mouse acts as a real Android mouse: hover, left/right/middle click, two-finger scroll. The iPad pointer is hidden so only the DeX cursor shows.
 - Resizes DeX when the iPad rotates or its window changes size.
 - **Phone screen mode:** the phone button in the side column hands the mouse and keyboard to the phone's own screen, next to DeX. Push the mouse off its left edge, or touch the iPad, to come back. Cmd-. is Back, Cmd-Return is Home; the ? button lists all shortcuts. Turn off the iPad's Cursor and Keyboard (Universal Control) first, or the mouse stutters.
+- **Keyboard and mouse only:** an option with no video. While DexPad is the focused app or Stage Manager window, the iPad's mouse and keyboard drive the phone's own screen; Cmd-Tab or click another window to get them back. It stays connected in the background (looped silence, mixed with other audio), so switching back is instant. Shrink its window as small as Stage Manager allows.
 - **Plug and go over USB-C.** The phone shares a network link over the cable (USB tethering) and the app finds it and connects. No Wi-Fi is needed.
 - Also works over Wi-Fi by typing the phone's address.
 
