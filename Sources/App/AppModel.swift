@@ -1,7 +1,8 @@
 import SwiftUI
 import AVFoundation
 import AVKit
-import ScrcpyCore
+import QuartzCore
+@preconcurrency import ScrcpyCore
 import Network
 
 func L(_ chinese: String, _ english: String) -> String {
@@ -22,6 +23,11 @@ private func userMessage(_ error: Error) -> String {
     case .target: return L("代理不支持此目标地址","The proxy cannot use this target address")
     }
 }
+
+private final class DisplayLinkProxy: NSObject {
+    @objc func tick() {}
+}
+
 private struct SavedProfiles: Codable { var last = Profile.dex; var profiles: [Profile] = [] }
 extension Profile { /// New profiles in the app start in DeX desktop mode; core keeps mirroring as its default.
     static var dex: Profile { var value = Profile(); value.desktop = true; return value } }
@@ -45,6 +51,7 @@ private final class ProfileStore {
     @Published var size = "1600"
     @Published var bitrate = "6"
     @Published var fps = "60"
+    @Published var desktopDpi = "380"
     @Published var language = UserDefaults.standard.string(forKey: "language") ?? "system" { didSet { UserDefaults.standard.set(language, forKey: "language") } }
     @Published var localName = UserDefaults.standard.string(forKey:"localName") ?? UIDevice.current.name { didSet { UserDefaults.standard.set(localName,forKey:"localName") } }
     @Published var profiles: [Profile] = []
@@ -60,20 +67,49 @@ private final class ProfileStore {
     @Published var pipActive = false
     @Published var zoomPercent = 100
     @Published var remoteScreenOff = false
+    @Published var discoveredDevices: [AdbService] = []
+    @Published var hotspotGateway: String? = nil
+    @Published var reconnecting = false
+    @Published var reconnectAttempt = 0
+    @Published var liveFps: Double = 0
+    @Published var liveMbps: Double = 0
+    @Published var liveBattery: Int? = nil
+    @Published var liveTempC: Double? = nil
+    @Published var display0Size: CGSize = CGSize(width: 1440, height: 3120)
+
+    var mapCmdToCtrl: Bool { profile.mapCmdToCtrl }
+    var naturalScroll: Bool { profile.naturalScroll }
+    var scrollSpeed: Double { profile.scrollSpeed }
     var advertisedLocalName: String { (try? AdbIdentity.deviceLabel(localName)) ?? L("名称需为 1–120 字节","Name must contain 1–120 UTF-8 bytes") }
     var effectiveLocale: Locale { language == "system" ? .current : Locale(identifier: language == "zh" ? "zh-Hans" : "en") }
+
     private var store: ProfileStore?, session: ScrcpySession?, audio: AudioBridge?
     private var generation = UUID()
-    private var landscape = false
+    private var landscape = UIScreen.main.bounds.width > UIScreen.main.bounds.height
     private var pipController: AVPictureInPictureController?
     private var pipStarting = false
     private var reconnectOnForeground = false
+    private var userSetRemoteScreen = false
+    private var wasReadyBeforeDrop = false
+    private var reconnectWork: DispatchWorkItem?
+    private var backgroundGraceWork: DispatchWorkItem?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var proMotionLink: CADisplayLink?
+    private let discovery = AdbDiscovery()
     private let usbMonitor = NWPathMonitor(requiredInterfaceType: .wiredEthernet)
+    private let wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
     private var usbScanning = false
+    private var lastSyncedClipboard: String?
+    private var lastPasteboardChangeCount = -1
+    private let frameTimeLock = NSLock()
+    private var lastVideoFrameTime: CFAbsoluteTime = 0
+    private var lastStallNotifyTime: CFAbsoluteTime = 0
+
     var cancelInput: (() -> Void)?
     var togglePhoneInput: (() -> Void)?, autoEnterPhone: (() -> Void)?
     var resetModifiers: (() -> Void)?
     var zoomCommand: ((ZoomCommand) -> Void)?
+
     override init() {
         super.init()
         do { let store = try ProfileStore(); self.store = store
@@ -96,6 +132,25 @@ private final class ProfileStore {
         }
         if CommandLine.arguments.contains("--autoconnect") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.connect() } }
         #endif
+
+        hotspotGateway = LocalAddress.defaultGatewayIPv4()
+        discovery.onChange = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.discoveredDevices = self.discovery.connectServices
+            }
+        }
+        if !CommandLine.arguments.contains(where: { $0.hasPrefix("--ui-test") }) {
+            if !active { discovery.start() }
+            wifiMonitor.pathUpdateHandler = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.hotspotGateway = LocalAddress.defaultGatewayIPv4()
+                }
+            }
+            wifiMonitor.start(queue: .global(qos: .utility))
+        }
+
         #if targetEnvironment(simulator)
         // No phone can be cabled to a simulator, and the Mac's wired LAN must not be scanned.
         #else
@@ -105,6 +160,7 @@ private final class ProfileStore {
         }
         #endif
     }
+
     /// Phone plugged in with USB (NCM) tethering: find its ADB port on the cable link and connect.
     private func usbPathChanged(_ path: NWPath) {
         guard path.status == .satisfied, !active, !usbScanning,
@@ -118,8 +174,100 @@ private final class ProfileStore {
             self.host = found; self.port = "5555"; self.profile.proxy.enabled = false; self.detachDraft(); self.connect()
         } }
     }
-    func hostBinding() -> Binding<String> { Binding(get: { self.host }, set: { if self.host != $0 { self.host = $0; self.profile.name = ""; self.profile.id = UUID() } }) }
-    func portBinding() -> Binding<String> { Binding(get: { self.port }, set: { if self.port != $0 { self.port = $0; self.profile.name = ""; self.profile.id = UUID() } }) }
+
+    func hostBinding() -> Binding<String> {
+        Binding(get: { self.host }, set: {
+            if self.host != $0 {
+                self.host = $0
+                if self.profile.servicePrefix.isEmpty && self.profile.deviceGuid.isEmpty {
+                    self.detachDraft()
+                }
+            }
+        })
+    }
+
+    func portBinding() -> Binding<String> {
+        Binding(get: { self.port }, set: {
+            if self.port != $0 {
+                self.port = $0
+                if self.profile.servicePrefix.isEmpty && self.profile.deviceGuid.isEmpty {
+                    self.detachDraft()
+                }
+            }
+        })
+    }
+
+    func desktopDpiBinding() -> Binding<String> {
+        Binding(get: { self.desktopDpi }, set: { value in
+            self.desktopDpi = value
+            if let parsed = Int(value.trimmingCharacters(in: .whitespacesAndNewlines)),
+               parsed == 0 || (160...480).contains(parsed) {
+                self.profile.desktopDpi = parsed
+            }
+        })
+    }
+
+    func setDesktopDpi(_ dpi: Int) {
+        let clamped = dpi == 0 ? 0 : max(160, min(480, dpi))
+        profile.desktopDpi = clamped
+        desktopDpi = String(clamped)
+        if active { persistRuntime() }
+    }
+
+    func scrollSpeedBinding() -> Binding<Double> {
+        Binding(get: { self.profile.scrollSpeed }, set: { value in
+            let clamped = max(0.25, min(3.0, value))
+            guard self.profile.scrollSpeed != clamped else { return }
+            self.profile.scrollSpeed = clamped
+            if self.active { self.persistRuntime() }
+        })
+    }
+
+    func refreshDiscovery() {
+        hotspotGateway = LocalAddress.defaultGatewayIPv4()
+        discovery.restart()
+    }
+
+    func connectToDiscovered(_ service: AdbService) {
+        guard !active else { return }
+        let prefix = service.servicePrefix
+        if !prefix.isEmpty, let matched = profiles.first(where: { !$0.servicePrefix.isEmpty && $0.servicePrefix == prefix }) {
+            apply(matched)
+        }
+        host = service.host
+        port = String(service.port)
+        profile.host = service.host
+        profile.port = service.port
+        if !prefix.isEmpty { profile.servicePrefix = prefix }
+        connect()
+    }
+
+    func connectToHotspotGateway() {
+        guard !active else { return }
+        let gateway = hotspotGateway ?? LocalAddress.defaultGatewayIPv4()
+        hotspotGateway = gateway
+        guard let gateway, !gateway.isEmpty else {
+            notice = L("未检测到热点网关地址", "No hotspot gateway address detected")
+            return
+        }
+        host = gateway
+        port = "5555"
+        profile.proxy.enabled = false
+        connect()
+    }
+
+    func applyPairedDevice(host: String, port: String, guid: String, servicePrefix: String) {
+        if !servicePrefix.isEmpty, let matched = profiles.first(where: { !$0.servicePrefix.isEmpty && $0.servicePrefix == servicePrefix }) {
+            apply(matched)
+        } else if !guid.isEmpty, let matched = profiles.first(where: { !$0.deviceGuid.isEmpty && $0.deviceGuid == guid }) {
+            apply(matched)
+        }
+        self.host = host
+        self.port = port
+        if !guid.isEmpty { profile.deviceGuid = guid }
+        if !servicePrefix.isEmpty { profile.servicePrefix = servicePrefix }
+    }
+
     func newProfile() { apply(Profile.dex); do { try persist() } catch { notice = userMessage(error) } }
     private func detachDraft() { profile.name = ""; profile.id = UUID() }
     func proxyString(_ path: WritableKeyPath<ProxySettings, String>) -> Binding<String> {
@@ -134,21 +282,51 @@ private final class ProfileStore {
     }
     func proxyEnabled() -> Binding<Bool> { Binding(get: { self.profile.proxy.enabled }, set: { self.profile.proxy.enabled = $0; self.detachDraft() }) }
     func proxyPortBinding() -> Binding<String> { Binding(get: { self.proxyPort }, set: { self.proxyPort = $0; if self.profile.proxy.enabled { self.detachDraft() } }) }
+
     private func draft() throws -> Profile {
-        guard let port = Int(port), let size = Int(size), let bitrate = Int(bitrate), let fps = Int(fps) else { throw ScrcpyError.message(L("端口与画面参数必须是整数", "Port and video values must be integers")) }
+        guard let port = Int(port), let size = Int(size), let bitrate = Int(bitrate), let fps = Int(fps),
+              let parsedDpi = Int(desktopDpi.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw ScrcpyError.message(L("端口与画面参数必须是整数", "Port and video values must be integers"))
+        }
+        guard parsedDpi == 0 || (160...480).contains(parsedDpi) else {
+            throw ScrcpyError.message(L("DPI 需为 0（自动）或 160–480", "DPI must be 0 (auto) or 160–480"))
+        }
         var value = profile; value.proxy.port = Int(proxyPort) ?? 0
-        // Start the DeX display at this screen's landscape pixel size; the canvas then resizes it to fit (flex_display).
-        let screen = UIScreen.main, px = (Int(max(screen.bounds.width, screen.bounds.height) * screen.scale) / 8 * 8, Int(min(screen.bounds.width, screen.bounds.height) * screen.scale) / 8 * 8)
-        value.desktopSize = "\(px.0)x\(px.1)/\(Int(screen.scale * 120))"; value.host = host.trimmingCharacters(in: .whitespacesAndNewlines); value.port = port; value.maxSize = size; value.bitrate = bitrate; value.fps = fps
+        // Start the DeX display at this screen's native physical pixels matching current orientation.
+        let screen = UIScreen.main, native = screen.nativeBounds
+        let longPx = Int(max(native.width, native.height)) / 8 * 8
+        let shortPx = Int(min(native.width, native.height)) / 8 * 8
+        let px = landscape ? (longPx, shortPx) : (shortPx, longPx)
+        let resolvedDpi = parsedDpi == 0 ? Int(screen.nativeScale * 190) : parsedDpi
+        value.desktopDpi = parsedDpi
+        value.desktopSize = "\(px.0)x\(px.1)/\(resolvedDpi)"
+        value.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        value.port = port; value.maxSize = size; value.bitrate = bitrate; value.fps = fps
         try value.validate(); return value
     }
-    func quality(_ index: Int) { size = ["1024","1600","2400"][index]; bitrate = ["2","6","12"][index]; fps = ["30","60","60"][index]; profile.codec = "h264" }
+
+    func quality(_ index: Int) {
+        guard (0...3).contains(index) else { return }
+        size = ["1024","1600","2400","2400"][index]
+        bitrate = ["2","6","24","36"][index]
+        fps = ["30","60","60","120"][index]
+        profile.codec = ["h264","h264","h265","h265"][index]
+    }
+
     var qualityName: String {
-        let values = [("1024","2","30"),("1600","6","60"),("2400","12","60")]
-        if profile.codec == "h264", let i = values.firstIndex(where: { $0 == (size,bitrate,fps) }) { return [L("省流","Economy"),L("均衡","Balanced"),L("高清","High")][i] }
+        let values = [("1024","2","30","h264"),("1600","6","60","h264"),("2400","24","60","h265"),("2400","36","120","h265")]
+        if let i = values.firstIndex(where: { $0 == (size,bitrate,fps,profile.codec) }) {
+            return [L("省流","Economy"),L("均衡","Balanced"),L("高清","High"),L("高刷","120Hz")][i]
+        }
         return L("自定义","Custom")
     }
-    func apply(_ value: Profile) { profile = value; proxyPort = String(value.proxy.port); host = value.host; port = String(value.port); size = String(value.maxSize); bitrate = String(value.bitrate); fps = String(value.fps) }
+
+    func apply(_ value: Profile) {
+        profile = value; proxyPort = String(value.proxy.port); host = value.host; port = String(value.port)
+        size = String(value.maxSize); bitrate = String(value.bitrate); fps = String(value.fps)
+        desktopDpi = String(value.desktopDpi)
+    }
+
     @discardableResult func save(name: String) -> Bool {
         do {
             let name = name.trimmingCharacters(in: .whitespacesAndNewlines); guard !name.isEmpty else { throw ScrcpyError.message(L("请输入配置名称", "Enter a profile name")) }
@@ -160,7 +338,7 @@ private final class ProfileStore {
     func delete(_ value: Profile) { profiles.removeAll { $0.id == value.id }; if profile.id == value.id { profile.name = ""; profile.id = UUID() }; do { try persist() } catch { notice = userMessage(error) } }
     private func persist() throws { guard let store else { throw ScrcpyError.message(L("配置存储不可用", "Profile storage unavailable")) }; try store.save(SavedProfiles(last: profile, profiles: profiles)) }
     private func persistRuntime() {
-        if let index = profiles.firstIndex(where: { $0.id == profile.id && $0.host == profile.host && $0.port == profile.port }) { profiles[index] = profile }
+        if let index = profiles.firstIndex(where: { $0.id == profile.id }) { profiles[index] = profile }
         do { try persist() } catch { notice = userMessage(error) }
     }
     func option(_ keyPath: WritableKeyPath<Profile, Bool>) -> Binding<Bool> { Binding(get: { self.profile[keyPath: keyPath] }, set: { self.setOption(keyPath, value: $0) }) }
@@ -185,10 +363,12 @@ private final class ProfileStore {
         case \.syncRotation: session?.setSyncRotation(value)
         case \.stayAwake: session?.setAwake(value)
         case \.showNavigation: cancelInput?()
+        case \.showHud: session?.setTelemetryEnabled(value)
         default: break
         }
         persistRuntime()
     }
+
     func connect() {
         guard !active else { return }
         do {
@@ -202,24 +382,47 @@ private final class ProfileStore {
             } else { begin(value) }
         } catch { notice = userMessage(error) }
     }
-    private func begin(_ value: Profile) {
+
+    private func begin(_ value: Profile, isReconnect: Bool = false) {
         do {
             guard let server = Bundle.main.url(forResource: "scrcpy-server", withExtension: "jar") else { throw ScrcpyError.message(L("缺少远端服务资源，请先运行构建脚本", "Missing Android services; run the resource preparation script")) }
             let core = try ScrcpySession(profile: value, identity: AdbIdentity(), serverURL: server, microphoneURL: Bundle.main.url(forResource: "microphone-server", withExtension: "jar") ?? server, clientName: localName)
-            generation = UUID(); let token = generation; profile = value; if value.viewOnly { profile.forwardMic = false }; try persist()
+            generation = UUID(); let token = generation
+            profile = value; if value.viewOnly { profile.forwardMic = false }
+            if !isReconnect {
+                reconnecting = false; reconnectAttempt = 0; wasReadyBeforeDrop = false
+                userSetRemoteScreen = false; remoteScreenOff = false
+                liveFps = 0; liveMbps = 0; liveBattery = nil; liveTempC = nil
+            }
+            try persist()
+
             let renderer = VideoRenderer(codec: value.codec), audio = AudioBridge()
-            self.renderer = renderer; self.audio = audio; session = core; active = true; ready = false; remoteScreenOff = false; status = L("正在连接…", "Connecting…"); notice = nil; keyboardVisible = false
+            self.renderer = renderer; self.audio = audio; session = core
+            active = true; ready = false
+            status = isReconnect ? L("正在重连…", "Reconnecting…") : L("正在连接…", "Connecting…")
+            if !isReconnect { notice = nil; keyboardVisible = false }
+
             if AVPictureInPictureController.isPictureInPictureSupported() {
                 let controller = AVPictureInPictureController(contentSource: AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: renderer.layer, playbackDelegate: self))
                 controller.delegate = self; pipController = controller
             } else { pipController = nil }
             UIApplication.shared.isIdleTimerDisabled = true
+            updateProMotion(fps: value.fps, enabled: !value.inputOnly)
+
             renderer.onFirstFrame = { [weak self] in Task { @MainActor in
                 guard let self, self.generation == token else { return }
-                self.ready = true; self.remoteScreenOff = self.profile.desktop && !self.profile.viewOnly; self.status = self.profile.viewOnly ? L("仅观看","View only") : L("已连接","Connected")
+                self.ready = true
+                self.wasReadyBeforeDrop = true
+                self.reconnecting = false
+                self.reconnectAttempt = 0
+                self.reconnectWork?.cancel(); self.reconnectWork = nil
+                self.discovery.stop()
+                if !self.userSetRemoteScreen {
+                    self.remoteScreenOff = self.profile.desktop && !self.profile.viewOnly
+                }
+                self.status = self.profile.viewOnly ? L("仅观看","View only") : L("已连接","Connected")
                 #if DEBUG
                 if CommandLine.arguments.contains("--ui-test-screen-cycle") {
-                    // Opt-in device check: exercise the tray action, then restore the display.
                     for (delay,on) in [(2.0,false),(10.0,true)] {
                         DispatchQueue.main.asyncAfter(deadline:.now()+delay) { [weak self] in
                             guard let self, self.generation == token, self.ready else { return }
@@ -229,16 +432,49 @@ private final class ProfileStore {
                 }
                 #endif
             } }
-            renderer.onError = { [weak self] error in Task { @MainActor in guard let self, self.generation == token else { return }; self.disconnect(message: error) } }
-            core.onVideo = { renderer.consume($0) }; core.onAudio = { audio.consume($0, configuration: $1) }
+            renderer.onError = { [weak self] error in Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                self.handleSessionFailure(ScrcpyError.message(error))
+            } }
+            renderer.onStats = { [weak self] fps, mbps in Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                self.liveFps = fps
+                self.liveMbps = mbps
+            } }
+
+            core.onVideo = { [weak self] frame in
+                if let self {
+                    self.frameTimeLock.lock()
+                    self.lastVideoFrameTime = CFAbsoluteTimeGetCurrent()
+                    self.frameTimeLock.unlock()
+                }
+                renderer.consume(frame)
+            }
+            core.onAudioCodec = { [weak audio] codec in audio?.setCodec(codec) }
+            core.onAudio = { audio.consume($0, configuration: $1) }
             core.onSize = { [weak self] w,h in Task { @MainActor in guard let self, self.generation == token else { return }; self.cancelInput?(); self.videoWidth = w; self.videoHeight = h } }
             core.onReady = { [weak self] name in Task { @MainActor in
                 guard let self, self.generation == token else { return }; self.deviceName = name
-                // No video comes in keyboard-and-mouse-only mode, so the session is ready once its input server is up.
                 if value.inputOnly {
-                    self.ready = true; self.status = L("已连接","Connected"); self.cancelInput?(); self.autoEnterPhone?()
-                    // Started now, in the foreground: iOS may refuse to start audio once the app is already in the background.
+                    self.ready = true; self.wasReadyBeforeDrop = true; self.reconnecting = false; self.reconnectAttempt = 0
+                    self.discovery.stop()
+                    self.status = L("已连接","Connected"); self.cancelInput?(); self.autoEnterPhone?()
                     if let error = self.audio?.playSilence(true) { self.notice = error }
+                }
+            } }
+            core.onClipboard = { [weak self] text in Task { @MainActor in
+                guard let self, self.generation == token, !text.isEmpty else { return }
+                if text == self.lastSyncedClipboard { return }
+                self.lastSyncedClipboard = text
+                UIPasteboard.general.string = text
+                self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
+            } }
+            core.onTelemetry = { [weak self] telemetry in Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                if let battery = telemetry.batteryPercent { self.liveBattery = battery }
+                if let temp = telemetry.tempCelsius { self.liveTempC = temp }
+                if let d0 = telemetry.display0Size, d0.0 > 0, d0.1 > 0 {
+                    self.display0Size = CGSize(width: d0.0, height: d0.1)
                 }
             } }
             core.onPhoneClosed = { [weak self] in Task { @MainActor in guard let self, self.generation == token, self.phoneMode else { return }; self.cancelInput?() } }
@@ -247,53 +483,181 @@ private final class ProfileStore {
                 case "Preparing remote services": self.status = L("正在准备远端服务","Preparing remote services")
                 default: self.status = text.hasPrefix("Receiving ") ? L("正在接收画面","Receiving video") : text
                 } } }
-            core.onFailure = { [weak self] error in Task { @MainActor in guard let self, self.generation == token else { return }; self.disconnect(message: userMessage(error)) } }
+            core.onFailure = { [weak self] error in Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                self.handleSessionFailure(error)
+            } }
             core.onWarning = { [weak self] text in Task { @MainActor in guard let self, self.generation == token else { return }; self.notice = text } }
             core.onSettingFailed = { [weak self, weak core] _ in Task { @MainActor in
                 guard let self, let core, self.generation == token else { return }
                 self.profile.forwardAudio = core.audioEnabled; self.profile.forwardMic = core.microphoneEnabled
                 audio.configure(playback: self.profile.forwardAudio, microphone: self.profile.forwardMic); self.persistRuntime()
             } }
+
             audio.onPCM = { [weak core] in core?.microphonePCM($0) }
             audio.onFailure = { [weak self] message,mic in Task { @MainActor in
                 guard let self, self.generation == token else { return }; self.notice = message
                 self.applyOption(mic ? \.forwardMic : \.forwardAudio, value: false)
             } }
             audio.configure(playback: value.forwardAudio && !value.inputOnly, microphone: value.forwardMic && !value.viewOnly && !value.inputOnly)
+            core.setTelemetryEnabled(value.showHud)
             core.orientation(landscape: landscape); core.start()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in guard let self, self.generation == token, !self.ready else { return }; self.disconnect(message: L("等待远端画面超时", "Timed out waiting for decoded video")) }
-        } catch { notice = userMessage(error) }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+                guard let self, self.generation == token, !self.ready else { return }
+                self.handleSessionFailure(ScrcpyError.message(L("等待远端画面超时", "Timed out waiting for decoded video")))
+            }
+        } catch {
+            if isReconnect { disconnect(message: userMessage(error)) }
+            else { notice = userMessage(error) }
+        }
     }
+
+    private func updateProMotion(fps: Int, enabled: Bool) {
+        proMotionLink?.invalidate()
+        proMotionLink = nil
+        guard enabled && fps > 60 else { return }
+        let link = CADisplayLink(target: DisplayLinkProxy(), selector: #selector(DisplayLinkProxy.tick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        proMotionLink = link
+    }
+
+    private func isAuthFailure(_ error: Error) -> Bool {
+        if let proxy = error as? ProxyFailure, case .authentication = proxy { return true }
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("auth") || lower.contains("cancelled") || lower.contains("denied") || lower.contains("permission")
+    }
+
+    private func handleSessionFailure(_ error: Error) {
+        let backoff = [1.5, 3.0, 6.0, 10.0]
+        let refused = (error as? ScrcpyError)?.isConnectionRefused == true
+        let hasMatchedDiscovery = !profile.servicePrefix.isEmpty && discoveredDevices.contains(where: { $0.servicePrefix == profile.servicePrefix })
+        let canRetry = active && !isAuthFailure(error) && (wasReadyBeforeDrop || (refused && (hasMatchedDiscovery || !profile.servicePrefix.isEmpty))) && reconnectAttempt < backoff.count
+
+        guard canRetry else {
+            disconnect(message: userMessage(error))
+            return
+        }
+
+        // Tear down dead session resources while staying in MirrorView for automatic backoff reconnect.
+        cancelInput?(); resetModifiers?(); phoneMode = false
+        let old = session; session = nil; generation = UUID(); ready = false
+        _ = audio?.playSilence(false); audio?.stop(); audio = nil; renderer.stop(); old?.disconnect(graceful: false)
+        updateProMotion(fps: 60, enabled: false)
+
+        reconnecting = true
+        reconnectAttempt += 1
+        let attempt = reconnectAttempt
+        let delay = backoff[attempt - 1]
+        status = L("连接中断，正在重连 (\(attempt)/\(backoff.count))…", "Reconnecting (\(attempt)/\(backoff.count))…")
+        discovery.start()
+
+        reconnectWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.active, self.reconnecting else { return }
+            if !self.profile.servicePrefix.isEmpty,
+               let fresh = self.discovery.connectServices.first(where: { $0.servicePrefix == self.profile.servicePrefix }) {
+                self.host = fresh.host
+                self.port = String(fresh.port)
+            }
+            do {
+                let value = try self.draft()
+                self.begin(value, isReconnect: true)
+            } catch {
+                self.disconnect(message: userMessage(error))
+            }
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func cancelReconnect() {
+        reconnectWork?.cancel(); reconnectWork = nil
+        reconnecting = false; reconnectAttempt = 0
+        disconnect()
+    }
+
     func disconnect(message: String? = nil) {
-        cancelInput?(); resetModifiers?(); phoneMode = false; let old = session; session = nil; generation = UUID(); active = false; ready = false; remoteScreenOff = false; keyboardVisible = false
+        reconnectWork?.cancel(); reconnectWork = nil
+        backgroundGraceWork?.cancel(); backgroundGraceWork = nil
+        endBackgroundTask()
+        cancelInput?(); resetModifiers?(); phoneMode = false
+        let old = session; session = nil; generation = UUID()
+        active = false; ready = false; reconnecting = false; reconnectAttempt = 0
+        wasReadyBeforeDrop = false; userSetRemoteScreen = false; remoteScreenOff = false; keyboardVisible = false
+        liveFps = 0; liveMbps = 0; liveBattery = nil; liveTempC = nil
+        updateProMotion(fps: 60, enabled: false)
         if pipActive || pipStarting { pipController?.stopPictureInPicture() }
         pipActive = false; pipStarting = false; pipController = nil
-        _ = audio?.playSilence(false); audio?.stop(); audio = nil; renderer.stop(); old?.disconnect(); UIApplication.shared.isIdleTimerDisabled = false
+        _ = audio?.playSilence(false); audio?.stop(); audio = nil; renderer.stop(); old?.disconnect()
+        UIApplication.shared.isIdleTimerDisabled = false
+        if !CommandLine.arguments.contains(where: { $0.hasPrefix("--ui-test") }) { discovery.start() }
         if let message { notice = message }
     }
+
+    private func checkVideoStall() {
+        guard ready, active, profile.desktop, !profile.inputOnly else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        frameTimeLock.lock()
+        let lastFrame = lastVideoFrameTime
+        let lastNotify = lastStallNotifyTime
+        let stalled = lastFrame > 0 && (now - lastFrame) > 3.0 && (now - lastNotify) > 5.0
+        if stalled { lastStallNotifyTime = now }
+        frameTimeLock.unlock()
+        if stalled { session?.notifyVideoStall() }
+    }
+
     func orientation(_ landscape: Bool) { guard self.landscape != landscape else { return }; cancelInput?(); resetModifiers?(); self.landscape = landscape; session?.orientation(landscape: landscape) }
     func rotate(right: Bool) { cancelInput?(); session?.rotate(right: right) }
     /// Set by the canvas while the mouse and keyboard drive the phone's own screen; keys follow it there.
     @Published var phoneMode = false
     var phoneAvailable: Bool { session?.phoneReady == true }
-    func key(_ code: UInt32, meta: UInt32 = 0) { if phoneMode || profile.inputOnly { session?.sendPhone(Control.chord(code, meta: meta)) } else if !profile.viewOnly { session?.key(code, meta: meta) } }
+    func ensurePhone() { session?.ensurePhone() }
+    func key(_ code: UInt32, meta: UInt32 = 0) { checkVideoStall(); if phoneMode || profile.inputOnly { session?.sendPhone(Control.chord(code, meta: meta)) } else if !profile.viewOnly { session?.key(code, meta: meta) } }
     func keyEvent(_ action: UInt8, code: UInt32, meta: UInt32, repeat count: UInt32 = 0) {
+        checkVideoStall()
         let bytes = Control.key(action: action, code: code, meta: meta, repeat: count)
         if phoneMode || profile.inputOnly { session?.sendPhone(bytes) } else if !profile.viewOnly { session?.send(bytes) }
     }
+    func setDeXUhidKeyboard(_ enabled: Bool) { guard !profile.viewOnly else { return }; session?.setDeXUhidKeyboard(enabled) }
+    func sendUhidKeyboard(modifiers: UInt8, keys: [UInt8]) { guard !profile.viewOnly else { return }; checkVideoStall(); session?.sendUhidKeyboard(modifiers: modifiers, keys: keys) }
+    func setGamepad(_ enabled: Bool) { guard !profile.viewOnly else { return }; session?.setGamepad(enabled) }
+    func sendGamepad(report: Data) { guard !profile.viewOnly else { return }; session?.sendGamepad(report: report) }
     func phoneReport(_ bytes: Data) { session?.sendPhone(bytes) }
     func phoneMouse(buttons: UInt8, dx: Int, dy: Int, wheel: Int = 0) { session?.phoneMouse(buttons: buttons, dx: dx, dy: dy, wheel: wheel) }
     /// The phone's panel has to be lit to use it; this also stops the watchdog from turning it off again.
     func setPhoneKeyboard(_ on: Bool) { session?.setPhoneKeyboard(on) }
     func phoneScreenOn() {
+        userSetRemoteScreen = true
         remoteScreenOff = false
         // Keyboard-and-mouse-only has no main control channel; WAKEUP through the phone channel lights the panel.
         if profile.inputOnly { session?.sendPhone(Control.chord(224)) } else { session?.setDisplayPower(true) }
     }
-    func mouse(_ action: UInt8, x: Int, y: Int, actionButton: UInt32, buttons: UInt32) { session?.send(Control.touch(action: action, pointer: Control.mousePointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: action == 1 ? 0 : 1, actionButton: actionButton, buttons: buttons)) }
-    func scroll(x: Int, y: Int, h: Double, v: Double) { session?.send(Control.scroll(x: x, y: y, width: videoWidth, height: videoHeight, h: h, v: v)) }
+    func mouse(_ action: UInt8, x: Int, y: Int, actionButton: UInt32, buttons: UInt32) {
+        checkVideoStall()
+        let packet = Control.touch(action: action, pointer: Control.mousePointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: action == 1 ? 0 : 1, actionButton: actionButton, buttons: buttons)
+        if action == 2 || action == 7 { session?.sendMouseMove(packet) } else { session?.send(packet) }
+    }
+    func mouseMove(_ action: UInt8, x: Int, y: Int, actionButton: UInt32, buttons: UInt32) {
+        checkVideoStall()
+        session?.sendMouseMove(Control.touch(action: action, pointer: Control.mousePointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: action == 1 ? 0 : 1, actionButton: actionButton, buttons: buttons))
+    }
+    func stylus(_ action: UInt8, x: Int, y: Int, pressure: Double, buttons: UInt32) {
+        checkVideoStall()
+        let packet = Control.touch(action: action, pointer: Control.stylusPointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: pressure, actionButton: 0, buttons: buttons)
+        if action == 2 || action == 7 { session?.sendMouseMove(packet) } else { session?.send(packet) }
+    }
+    func scroll(x: Int, y: Int, h: Double, v: Double, buttons: UInt32 = 0) {
+        checkVideoStall()
+        session?.send(Control.scroll(x: x, y: y, width: videoWidth, height: videoHeight, h: h, v: v, buttons: buttons))
+    }
     func resizeDisplay(width: Int, height: Int) { session?.resizeDisplay(width: width, height: height) }
-    func touch(_ action: UInt8, pointer: UInt64, x: Int, y: Int, pressure: Double) { session?.send(Control.touch(action: action, pointer: pointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: pressure)) }
+    func touch(_ action: UInt8, pointer: UInt64, x: Int, y: Int, pressure: Double) {
+        checkVideoStall()
+        let packet = Control.touch(action: action, pointer: pointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: pressure)
+        if action == 2 { session?.sendMouseMove(packet) } else { session?.send(packet) }
+    }
     func expandNotifications() { guard !profile.viewOnly else { return }; cancelInput?(); session?.expandNotifications() }
     func expandSettings() { guard !profile.viewOnly else { return }; cancelInput?(); session?.expandSettings() }
     func setRemoteScreen(on: Bool) {
@@ -301,17 +665,101 @@ private final class ProfileStore {
         #if DEBUG
         DisplayControlTrace.record("button targetOn=\(on) session=\(session != nil)")
         #endif
+        userSetRemoteScreen = true
         cancelInput?(); remoteScreenOff = !on; session?.setDisplayPower(on)
     }
     func pressRemotePowerKey() {
         guard ready, !profile.viewOnly else { return }
+        userSetRemoteScreen = true
         cancelInput?(); remoteScreenOff = false; session?.pressPowerKey()
     }
     func navigate(_ edge: Int) { switch edge { case 0,1: key(4); case 2: key(3); default: expandSettings() } }
     func text(_ text: String) {
-        do { if phoneMode || profile.inputOnly { session?.sendPhone(try Control.paste(text)) } else { try session?.paste(text) } } catch { notice = userMessage(error) }
+        do {
+            lastSyncedClipboard = text
+            if phoneMode || profile.inputOnly { session?.sendPhone(try Control.paste(text)) }
+            else { try session?.paste(text) }
+        } catch { notice = userMessage(error) }
     }
-    func paste() { if let text = UIPasteboard.general.string { self.text(text) } }
+    func paste() { syncLocalClipboardToRemote(paste: true) }
+
+    func syncLocalClipboardToRemote(paste: Bool) {
+        guard active, !profile.viewOnly else { return }
+        if !paste && UIPasteboard.general.changeCount == lastPasteboardChangeCount { return }
+        guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
+        let count = UIPasteboard.general.changeCount
+        if !paste && text == lastSyncedClipboard {
+            lastPasteboardChangeCount = count
+            return
+        }
+        lastSyncedClipboard = text
+        lastPasteboardChangeCount = count
+        do {
+            if phoneMode || profile.inputOnly {
+                session?.sendPhone(try Control.setClipboard(text, paste: paste))
+            } else {
+                try session?.setClipboard(text, paste: paste)
+            }
+        } catch { notice = userMessage(error) }
+    }
+
+    func captureScreenshot() {
+        guard let img = renderer.captureCurrentFrame() else {
+            notice = L("当前没有可截取的画面", "No video frame available to capture")
+            return
+        }
+        UIPasteboard.general.image = img
+        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+        notice = L("已保存截图到相册与剪贴板", "Screenshot saved to Photos & clipboard")
+    }
+
+    func sendFiles(_ urls: [URL]) {
+        guard active, session != nil else {
+            notice = L("未连接到设备", "Not connected to a device")
+            return
+        }
+        for url in urls {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let filename = url.lastPathComponent
+                    Task { @MainActor [weak self] in
+                        self?.sendFileData(filename: filename, data: data)
+                    }
+                } catch {
+                    Task { @MainActor [weak self] in
+                        self?.notice = L("无法读取文件：", "Cannot read file: ") + error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    func sendFileData(filename: String, data: Data) {
+        guard active, let session else {
+            notice = L("未连接到设备", "Not connected to a device")
+            return
+        }
+        let token = generation
+        notice = L("正在发送 ", "Sending ") + filename + "…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let remotePath = try session.pushFileToDownloads(filename: filename, data: data)
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.notice = L("已发送至：", "Saved to: ") + remotePath
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.notice = L("发送文件失败：", "File transfer failed: ") + error.localizedDescription
+                }
+            }
+        }
+    }
+
     func toggleKeyboard() { cancelInput?(); resetModifiers?(); keyboardVisible.toggle() }
     func zoom(_ command: ZoomCommand) { zoomCommand?(command) }
     func togglePip() { if pipActive { stopPip() } else { startPip() } }
@@ -332,21 +780,67 @@ private final class ProfileStore {
         pipController.stopPictureInPicture()
         audio?.setKeepAlive(false)
     }
+
     func handleBackground() {
         // Keyboard-and-mouse-only stays connected in the background, so switching back is instant.
         if active && profile.inputOnly { return }
         guard active, !pipActive, !pipStarting else { return }
-        backgroundDisconnect()
+        backgroundGraceWork?.cancel()
+        endBackgroundTask()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "DexPadBackgroundGrace") { [weak self] in
+            Task { @MainActor [weak self] in self?.expireBackgroundGrace(immediate: true) }
+        }
+        guard backgroundTask != .invalid else {
+            backgroundDisconnect()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in self?.expireBackgroundGrace(immediate: false) }
+        backgroundGraceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
+
+    private func expireBackgroundGrace(immediate: Bool) {
+        backgroundGraceWork?.cancel(); backgroundGraceWork = nil
+        let task = backgroundTask
+        backgroundTask = .invalid
+        if active && !pipActive && !pipStarting && !profile.inputOnly {
+            backgroundDisconnect()
+        }
+        if task != .invalid {
+            if immediate || UIApplication.shared.backgroundTimeRemaining <= 3 {
+                UIApplication.shared.endBackgroundTask(task)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    UIApplication.shared.endBackgroundTask(task)
+                }
+            }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        let task = backgroundTask
+        backgroundTask = .invalid
+        UIApplication.shared.endBackgroundTask(task)
+    }
+
     func backgroundDisconnect() {
         reconnectOnForeground = true
         disconnect(message: L("已离开远控界面，连接结束", "Left the remote screen; connection closed"))
     }
+
     func handleForeground() {
+        backgroundGraceWork?.cancel(); backgroundGraceWork = nil
+        endBackgroundTask()
+        hotspotGateway = LocalAddress.defaultGatewayIPv4()
         if pipActive { stopPip() }
         if reconnectOnForeground && !active { reconnectOnForeground = false; connect() }
         else { reconnectOnForeground = false }
+        if !active && !CommandLine.arguments.contains(where: { $0.hasPrefix("--ui-test") }) {
+            discovery.start()
+        }
     }
+
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor [weak self] in
             guard let self, pictureInPictureController === self.pipController else { return }
