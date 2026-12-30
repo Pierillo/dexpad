@@ -23,35 +23,82 @@ public struct AdbPacket {
 }
 
 final class SocketTransport {
-    private let tlsLock = NSLock(), rawWriteLock = NSLock()
+    private let tlsLock = NSLock(), rawWriteLock = NSLock(), stateLock = NSLock()
     private var tls: AdbTLS?
+    private var manuallyClosed = false
     let connection: NWConnection
     private let destinationHost: String, destinationPort: Int, proxy: ProxySettings
     private let queue = DispatchQueue(label: "scrcpy.socket")
+    var onDead: ((Error) -> Void)?
+
     init(host: String, port: Int, proxy: ProxySettings = ProxySettings()) throws {
         self.destinationHost = host; self.destinationPort = port; self.proxy = proxy
         try proxy.validate()
         let endpointHost = proxy.enabled ? proxy.host : host, endpointPort = proxy.enabled ? proxy.port : port
         guard let port = NWEndpoint.Port(rawValue: UInt16(exactly: endpointPort) ?? 0), port.rawValue != 0 else { throw ScrcpyError.message("Invalid port") }
-        let params = proxy.enabled && proxy.type == "https" ? NWParameters.tls : NWParameters.tcp; params.prohibitedInterfaceTypes = []
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 5
+        tcp.keepaliveInterval = 2
+        tcp.keepaliveCount = 3
+        tcp.connectionTimeout = 5
+        let params = proxy.enabled && proxy.type == "https" ? NWParameters(tls: NWProtocolTLS.Options(), tcp: tcp) : NWParameters(tls: nil, tcp: tcp)
+        params.prohibitedInterfaceTypes = []
+        params.serviceClass = .interactiveVideo
         connection = NWConnection(host: NWEndpoint.Host(endpointHost), port: port, using: params)
     }
+
+    private static func isConnectionRefused(_ error: NWError) -> Bool {
+        if case .posix(let code) = error, code == .ECONNREFUSED { return true }
+        return false
+    }
+
     func connect() throws {
         let ready = DispatchSemaphore(value: 0); let lock = NSLock(); var result: Error?; var finished = false
-        connection.stateUpdateHandler = { state in
-            lock.lock(); defer { lock.unlock() }
-            guard !finished else { return }
-            switch state {
-            case .ready: finished = true; ready.signal()
-            case .failed(let e): result = e; finished = true; ready.signal()
-            case .cancelled: result = ScrcpyError.message("Connection cancelled"); finished = true; ready.signal()
-            default: break
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            lock.lock()
+            if !finished {
+                switch state {
+                case .ready:
+                    finished = true; lock.unlock(); ready.signal()
+                case .waiting(let e) where !self.proxy.enabled && Self.isConnectionRefused(e):
+                    result = ScrcpyError.connectionRefused(host: self.destinationHost, port: self.destinationPort)
+                    finished = true; lock.unlock(); ready.signal()
+                    self.connection.cancel()
+                case .failed(let e):
+                    result = (!self.proxy.enabled && Self.isConnectionRefused(e)) ? ScrcpyError.connectionRefused(host: self.destinationHost, port: self.destinationPort) : e
+                    finished = true; lock.unlock(); ready.signal()
+                case .cancelled:
+                    result = ScrcpyError.message("Connection cancelled"); finished = true; lock.unlock(); ready.signal()
+                default:
+                    lock.unlock()
+                }
+            } else {
+                lock.unlock()
+                if case .failed(let e) = state {
+                    self.notifyDead(e)
+                }
+            }
+        }
+        connection.viabilityUpdateHandler = { [weak self] viable in
+            guard let self, !viable else { return }
+            let isConnected = lock.withValue { finished }
+            if isConnected {
+                self.notifyDead(ScrcpyError.message("Network connection lost"))
             }
         }
         connection.start(queue: queue)
-        guard ready.wait(timeout: .now() + 10) == .success else { connection.cancel(); throw ScrcpyError.message("ADB TCP connection timed out") }
+        guard ready.wait(timeout: .now() + 5) == .success else {
+            connection.cancel()
+            throw ScrcpyError.message("ADB TCP connection timed out")
+        }
         if let error = lock.withValue({ result }) {
-            if proxy.enabled { if let network = error as? NWError, case .tls = network { throw ProxyFailure.tls }; throw ProxyFailure.transport }
+            if proxy.enabled {
+                if let network = error as? NWError, case .tls = network { throw ProxyFailure.tls }
+                throw ProxyFailure.transport
+            }
             throw error
         }
         if proxy.enabled {
@@ -64,6 +111,18 @@ final class SocketTransport {
             catch { close(); throw error }
         }
     }
+
+    private func notifyDead(_ error: Error) {
+        let shouldNotify = stateLock.withValue { () -> Bool in
+            guard !manuallyClosed else { return false }
+            manuallyClosed = true
+            return true
+        }
+        guard shouldNotify else { return }
+        connection.cancel()
+        onDead?(error)
+    }
+
     private func rawRead(_ maximum: Int) throws -> Data {
         let done = DispatchSemaphore(value:0); var bytes: Data?; var failure: Error?
         connection.receive(minimumIncompleteLength:1,maximumLength:maximum) { data,_,_,error in bytes=data; failure=error; done.signal() }; done.wait()
@@ -112,7 +171,10 @@ final class SocketTransport {
         }
     }
     func exportedKey() throws -> Data { try tlsLock.withValue { guard let tls else { throw ScrcpyError.message("No TLS session") }; return try tls.exportedKey() } }
-    func close() { connection.cancel() }
+    func close() {
+        stateLock.withValue { manuallyClosed = true }
+        connection.cancel()
+    }
 }
 
 public final class AdbConnection {
@@ -125,7 +187,17 @@ public final class AdbConnection {
     private var closed = false
     public private(set) var maxData = 256 * 1024
     public var onClose: ((Error) -> Void)?
-    public init(host: String, port: Int, identity: AdbIdentity, clientName: String = "scrcpy-ios", proxy: ProxySettings = ProxySettings()) throws { self.clientName = clientName; transport = try SocketTransport(host: host, port: port, proxy: proxy); self.identity = identity }
+    public init(host: String, port: Int, identity: AdbIdentity, clientName: String = "scrcpy-ios", proxy: ProxySettings = ProxySettings()) throws {
+        self.clientName = clientName
+        transport = try SocketTransport(host: host, port: port, proxy: proxy)
+        self.identity = identity
+        transport.onDead = { [weak self] error in
+            guard let self else { return }
+            let notify = !self.lock.withValue { self.closed }
+            self.close()
+            if notify { self.onClose?(error) }
+        }
+    }
     public func connect() throws {
         try transport.connect()
         let timeout = DispatchWorkItem { [weak self] in self?.close() }
@@ -177,11 +249,45 @@ public final class AdbConnection {
     public func open(_ destination: String, timeout: TimeInterval = 10) throws -> AdbStream {
         let stream: AdbStream = try lock.withValue {
             guard !closed else { throw ScrcpyError.message("Session closed") }
-            let id = nextID; nextID &+= 1
+            var id = nextID; nextID &+= 1; if nextID == 0 { nextID = 1 }
+            if id == 0 { id = 1; nextID = 2 }
             let stream = AdbStream(id: id, connection: self); streams[id] = stream; return stream
         }
         do { try send(AdbPacket("OPEN", stream.id, 0, Data((destination + "\0").utf8))); try stream.waitOpen(timeout); return stream }
         catch { stream.close(); throw error }
+    }
+    /// Stream a file to Android over ADB sync SEND in <= 64 KiB chunks (default mode 0644).
+    public func pushFile(remotePath: String, data: Data, mode: UInt32 = 0o100644, shouldContinue: (() -> Bool)? = nil) throws {
+        guard shouldContinue?() ?? true else { throw ScrcpyError.message("Cancelled") }
+        let sync = try open("sync:"); defer { sync.close() }
+        func chunk(_ tag: String, _ bytes: Data) throws {
+            var out = Data(tag.utf8); out.appendLE(UInt32(bytes.count)); out += bytes
+            try sync.write(out)
+        }
+        try chunk("SEND", Data("\(remotePath),\(mode)".utf8))
+        let limit = min(65528, maxData - 8)
+        for start in stride(from: 0, to: data.count, by: limit) {
+            guard shouldContinue?() ?? true else { throw ScrcpyError.message("Cancelled") }
+            try chunk("DATA", data.subdata(in: start..<min(data.count, start + limit)))
+        }
+        var done = Data("DONE".utf8); done.appendLE(UInt32(Date().timeIntervalSince1970)); try sync.write(done)
+        let answer = try sync.read(8)
+        guard String(decoding: answer.prefix(4), as: UTF8.self) == "OKAY" else {
+            throw ScrcpyError.message("Remote file upload failed")
+        }
+    }
+    /// Run a short shell command and collect its UTF-8 output until stream EOF or timeout.
+    public func shell(_ command: String, timeout: TimeInterval = 5) throws -> String {
+        let stream = try open("shell:" + command, timeout: timeout)
+        let deadline = DispatchWorkItem { stream.close() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
+        defer { deadline.cancel(); stream.close() }
+        var out = Data()
+        while out.count < 512 * 1024 {
+            do { out += try stream.readChunk() }
+            catch { break }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
     fileprivate func remove(_ id: UInt32) { _ = lock.withValue { streams.removeValue(forKey: id) } }
     public func close() {
