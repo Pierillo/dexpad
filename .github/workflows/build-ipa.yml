@@ -1,0 +1,201 @@
+name: Build DexPad IPA
+
+on:
+  push:
+    branches:
+      - feat/ipad-s25-pro
+  workflow_dispatch:
+    inputs:
+      bundle_id_prefix:
+        description: Reverse-DNS bundle ID prefix
+        required: false
+        default: com.pierillo
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          brew install xcodegen
+          command -v cmake >/dev/null || brew install cmake
+
+      - name: Read SDK versions for cache key
+        id: sdk
+        run: |
+          echo "macosx=$(xcrun --sdk macosx --show-sdk-version)" >> "$GITHUB_OUTPUT"
+          echo "iphoneos=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache BoringSSL
+        uses: actions/cache@v4
+        with:
+          path: build/boringssl
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-mac${{ steps.sdk.outputs.macosx }}-ios${{ steps.sdk.outputs.iphoneos }}-${{ hashFiles('scripts/prepare-crypto.py', 'scripts/build-crypto.sh') }}
+
+      - name: Prepare resources, BoringSSL, and Xcode project
+        run: |
+          python3 scripts/prepare-resources.py
+          scripts/build-crypto.sh macosx
+          scripts/build-crypto.sh iphoneos
+          xcodegen generate
+
+      - name: Run core tests
+        run: xcrun swift test
+
+      - name: Compute version metadata
+        id: meta
+        env:
+          INPUT_PREFIX: ${{ inputs.bundle_id_prefix }}
+        run: |
+          VERSION="1.2.${GITHUB_RUN_NUMBER}"
+          BUILD_NUMBER="$((17 + GITHUB_RUN_NUMBER))"
+          BUNDLE_PREFIX="${INPUT_PREFIX:-com.pierillo}"
+          DATE_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          SUBJECT="$(git log -1 --pretty=%s)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "bundle_prefix=$BUNDLE_PREFIX" >> "$GITHUB_OUTPUT"
+          echo "date_iso=$DATE_ISO" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          {
+            echo 'notes<<__END_NOTES__'
+            echo "${SUBJECT} (${SHORT_SHA})"
+            echo '__END_NOTES__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Archive and package unsigned IPA
+        run: |
+          rm -rf build/Scrcpy.xcarchive build/DexPad.ipa
+          xcodebuild -project Scrcpy.xcodeproj -scheme Scrcpy -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Scrcpy.xcarchive \
+            BUNDLE_ID_PREFIX="${{ steps.meta.outputs.bundle_prefix }}" \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
+            CODE_SIGNING_ALLOWED=NO archive
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+
+          source = Path('build/Scrcpy.xcarchive/Products/Applications/Scrcpy.app')
+          out = Path('build/DexPad.ipa')
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as archive:
+              for file in sorted(source.rglob('*')):
+                  if file.is_file():
+                      archive.write(file, Path('Payload/Scrcpy.app') / file.relative_to(source))
+          print('Created', out, out.stat().st_size)
+          PY
+
+      - name: Generate SideStore source.json
+        env:
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          BUNDLE_PREFIX: ${{ steps.meta.outputs.bundle_prefix }}
+          DATE_ISO: ${{ steps.meta.outputs.date_iso }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          repo = os.environ["REPO"]
+          ref_name = os.environ["REF_NAME"]
+          version = os.environ["VERSION"]
+          build_version = os.environ["BUILD_NUMBER"]
+          bundle_prefix = os.environ["BUNDLE_PREFIX"]
+          date_iso = os.environ["DATE_ISO"]
+          notes = os.environ["NOTES"].strip()
+
+          ipa_path = Path("build/DexPad.ipa")
+          size = ipa_path.stat().st_size
+          download_url = f"https://github.com/{repo}/releases/download/latest/DexPad.ipa"
+          icon_url = f"https://raw.githubusercontent.com/{repo}/{ref_name}/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          website = f"https://github.com/{repo}/tree/{ref_name}"
+
+          source = {
+              "name": "DexPad (Pierillo)",
+              "identifier": f"{bundle_prefix}.dexpad.source",
+              "subtitle": "Samsung DeX on iPad Pro (scrcpy 5.2)",
+              "description": "Automated macOS cloud builds of Pierillo's DexPad fork for Galaxy S25 Ultra and iPad Pro.",
+              "iconURL": icon_url,
+              "website": website,
+              "tintColor": "#15C196",
+              "apps": [
+                  {
+                      "name": "DexPad",
+                      "bundleIdentifier": f"{bundle_prefix}.dexpad",
+                      "developerName": "Pierillo (fork of ericmigi/dexpad)",
+                      "subtitle": "Samsung DeX on iPad with 120Hz, UHID keyboard, Apple Pencil & Gamepad.",
+                      "localizedDescription": "Use your iPad as a full-screen 1:1 native display, Spanish UHID keyboard, trackpad, Apple Pencil, and Gamepad for Samsung DeX on Galaxy phones (scrcpy-server v5.2).",
+                      "iconURL": icon_url,
+                      "tintColor": "#15C196",
+                      "version": version,
+                      "buildVersion": build_version,
+                      "versionDate": date_iso,
+                      "versionDescription": notes,
+                      "downloadURL": download_url,
+                      "size": size,
+                      "minOSVersion": "16.0",
+                      "versions": [
+                          {
+                              "version": version,
+                              "buildVersion": build_version,
+                              "date": date_iso,
+                              "localizedDescription": notes,
+                              "downloadURL": download_url,
+                              "size": size,
+                              "minOSVersion": "16.0",
+                          }
+                      ],
+                  }
+              ],
+              "news": [],
+          }
+
+          out = Path("build/source.json")
+          out.write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")
+          PY
+          python3 -m json.tool build/source.json >/dev/null
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DexPad-IPA
+          path: |
+            build/DexPad.ipa
+            build/source.json
+
+      - name: Publish rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+          SHA: ${{ github.sha }}
+        run: |
+          TITLE="DexPad Latest (v${VERSION} build ${BUILD_NUMBER})"
+          BODY="$(printf 'Automated cloud build from `feat/ipad-s25-pro`.\n\n- %s\n- SideStore Source URL: https://github.com/%s/releases/download/latest/source.json' "$NOTES" "$GITHUB_REPOSITORY")"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --target "$SHA" --title "$TITLE" --notes "$BODY"
+            gh release upload latest build/DexPad.ipa build/source.json --clobber
+          else
+            gh release create latest build/DexPad.ipa build/source.json \
+              --target "$SHA" \
+              --title "$TITLE" \
+              --notes "$BODY" \
+              --prerelease=false
+          fi
